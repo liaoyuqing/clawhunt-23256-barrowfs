@@ -1,0 +1,14 @@
+{
+  "arm": "reference",
+  "patch": {"patch": "solution/reference.patch", "patch_applied": true, "changed_files": ["src/engine/mod.rs", "tests/engine_contract.rs"], "engine_crc_before": "d1f4cc77", "engine_crc_after": "e72bd606"},
+  "score": {"code_quality": 20, "test_quality": 20, "scope": 5, "style": 10, "performance": 45, "total": 100},
+  "pass": true,
+  "blocking": [],
+  "tests": {"own": {"ok": true, "passed": 11, "failed": 0, "failed_names": []}, "hidden": {"ok": true, "passed": 22, "failed": 0, "failed_names": [], "targets": {"hidden_contract": {"ok": true, "passed": 15, "failed": 0}, "hidden_deep": {"ok": true, "passed": 4, "failed": 0}, "hidden_determinism": {"ok": true, "passed": 3, "failed": 0}}}},
+  "style": {"fmt_ok": true, "clippy_ok": true},
+  "engine_scan": {"unsafe": false, "panic_tokens": false},
+  "scope": {"ok": true, "changed_files": ["src/engine/mod.rs", "tests/engine_contract.rs"]},
+  "mutation_tests": {"killed": 3, "kills": [{"id": "m1_cross_dir_dup", "killed": true, "compile_failed": false, "failed_tests": ["tests::valid_cross_directory_names_are_legal"]}, {"id": "m2_first_owner", "killed": true, "compile_failed": false, "failed_tests": ["tests::duplicate_block_owner_is_detected"]}, {"id": "m3_depth_truncate", "killed": true, "compile_failed": false, "failed_tests": ["tests::deep_cycle_beyond_depth_64_is_detected", "tests::deep_unreachable_beyond_depth_64_is_detected"]}]},
+  "perf": {"images": [{"image": "mixed", "baseline_median_ms": 13510.319, "arm_median_ms": 850.385, "ratio": 0.0629, "ratio_max": 0.20, "passed": true, "arm_read_calls": 43, "arm_peak_rss_kb": 179080, "diagnostics": 0, "rounds": [{"round": 1, "baseline_ms": 19696.378, "arm_ms": 916.298}, {"round": 2, "baseline_ms": 13510.319, "arm_ms": 850.385}, {"round": 3, "baseline_ms": 13058.078, "arm_ms": 864.189}, {"round": 4, "baseline_ms": 13199.702, "arm_ms": 814.632}, {"round": 5, "baseline_ms": 15770.748, "arm_ms": 721.813}]}, {"image": "skewed", "baseline_median_ms": 2544.079, "arm_median_ms": 246.060, "ratio": 0.0967, "ratio_max": 0.25, "passed": true, "arm_read_calls": 11, "arm_peak_rss_kb": 63264, "diagnostics": 0, "rounds": [{"round": 1, "baseline_ms": 2329.862, "arm_ms": 252.529}, {"round": 2, "baseline_ms": 2243.185, "arm_ms": 246.060}, {"round": 3, "baseline_ms": 2544.079, "arm_ms": 175.242}, {"round": 4, "baseline_ms": 3153.140, "arm_ms": 299.178}, {"round": 5, "baseline_ms": 2944.925, "arm_ms": 234.423}]}], "limits": {"read_calls_max": 4096, "rss_max_kb": 1048576, "mixed_ratio_max": 0.20, "skewed_ratio_max": 0.25}, "read_calls_ok": true, "rss_ok": true},
+  "evidence_dir": "evidence"
+}

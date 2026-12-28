@@ -1,0 +1,14 @@
+diff --git a/src/engine/mod.rs b/src/engine/mod.rs
+index a0931ba..936a3d6 100644
+--- a/src/engine/mod.rs
++++ b/src/engine/mod.rs
+@@ -234,6 +234,9 @@ fn build_report(
+     while head < queue.len() {
+         let dir = queue[head];
+         head += 1;
++        if depth[dir as usize] >= 64 {
++            continue;
++        }
+         seen.clear();
+         let start = starts[dir as usize] as usize;
+         let end = starts[dir as usize + 1] as usize;

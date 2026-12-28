@@ -1,0 +1,13 @@
+[package]
+name = "barrowfs-grader"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+barrowfs = { path = "../../environment" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1

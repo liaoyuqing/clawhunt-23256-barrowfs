@@ -1,0 +1,1173 @@
+diff --git a/src/engine/mod.rs b/src/engine/mod.rs
+index 33715ae..a0931ba 100644
+--- a/src/engine/mod.rs
++++ b/src/engine/mod.rs
+@@ -1,15 +1,39 @@
+-//! Starter engine: correct but deliberately conservative.
+-//!
+-//! It reads one inode and one directory-entry block at a time through the
+-//! positional reader, allocates a fresh buffer for every name, uses a generic
+-//! HashMap for name deduplication and a BTreeMap for block ownership, and does
+-//! all decoding and CRC32C checks serially. The observable behaviour (diagnostic
+-//! set and canonical report bytes) is the specification; see instruction.md.
++//! Optimized engine: batched sequential reads, four-thread CRC32C, compact
++//! arena adjacency, a dense block-owner table and an iterative breadth-first
++//! traversal. Public behaviour and canonical report bytes are unchanged.
+ 
+ use crate::format::*;
+ use crate::{FsError, ImageReader};
+-use std::collections::{BTreeMap, HashMap, VecDeque};
++use std::collections::HashMap;
++use std::hash::{BuildHasherDefault, Hasher};
+ use std::io;
++use std::thread;
++
++/// Small deterministic FNV-1a hasher for byte-slice name keys.
++struct FnvHasher(u64);
++
++impl Default for FnvHasher {
++    fn default() -> Self {
++        FnvHasher(0xcbf2_9ce4_8422_2325)
++    }
++}
++
++impl Hasher for FnvHasher {
++    fn finish(&self) -> u64 {
++        self.0
++    }
++    fn write(&mut self, bytes: &[u8]) {
++        for &b in bytes {
++            self.0 ^= b as u64;
++            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
++        }
++    }
++}
++
++type NameMap<'a> = HashMap<&'a [u8], (), BuildHasherDefault<FnvHasher>>;
++
++const IO_CHUNK: usize = 8 * 1024 * 1024;
++const THREADS: usize = 4;
+ 
+ fn read_exact_at(reader: &mut dyn ImageReader, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+     let mut done = 0;
+@@ -56,214 +80,208 @@ fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+     a_start < b_start + b_len && b_start < a_start + a_len
+ }
+ 
+-/// Run the fsck over the image exposed by `reader`.
+-pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
+-    let mut sb_block = [0u8; BLOCK_SIZE];
+-    read_exact_at(reader, 0, &mut sb_block)?;
+-    let sb = parse_superblock(&sb_block)?;
+-    let total_blocks = sb.total_blocks as u32;
+-    let inode_count = sb.inode_count as u32;
+-    let data_start = sb.data_start();
+-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
++#[derive(Clone, Copy)]
++struct ExtentRec {
++    inode: u32,
++    start: u64,
++    count: u32,
++}
+ 
+-    // Bitmap: one positional read per bitmap block.
+-    let mut bitmap = vec![0u8; sb.bitmap_blocks as usize * BLOCK_SIZE];
+-    for b in 0..sb.bitmap_blocks {
+-        let off = (sb.bitmap_start + b) * BLOCK_SIZE as u64;
+-        let dst = &mut bitmap[b as usize * BLOCK_SIZE..(b as usize + 1) * BLOCK_SIZE];
+-        read_exact_at(reader, off, dst)?;
+-    }
++struct InodePart {
++    itypes: Vec<u16>,
++    nlinks: Vec<u32>,
++    bad_crc: Vec<u32>,
++    bad_type: Vec<(u32, u16)>,
++    too_many: Vec<(u32, u16)>,
++    extents: Vec<ExtentRec>,
++}
+ 
+-    // Inodes: one positional read per inode.
+-    let mut itypes = vec![0u16; inode_count as usize];
+-    let mut nlinks = vec![0u32; inode_count as usize];
+-    let mut extents: Vec<Vec<Extent>> = vec![Vec::new(); inode_count as usize];
+-    let mut owners: BTreeMap<u32, u32> = BTreeMap::new();
+-    let mut i = 1u32;
+-    while i < inode_count {
+-        let mut raw = [0u8; INODE_SIZE];
+-        let off = sb.inode_table_offset() + i as u64 * INODE_SIZE as u64;
+-        read_exact_at(reader, off, &mut raw)?;
+-        let inode = decode_inode(&raw);
+-        itypes[i as usize] = inode.itype;
+-        nlinks[i as usize] = inode.nlink;
++fn parse_inode_part(base_inode: u32, bytes: &[u8]) -> InodePart {
++    let n = bytes.len() / INODE_SIZE;
++    let mut part = InodePart {
++        itypes: Vec::with_capacity(n),
++        nlinks: Vec::with_capacity(n),
++        bad_crc: Vec::new(),
++        bad_type: Vec::new(),
++        too_many: Vec::new(),
++        extents: Vec::new(),
++    };
++    for (k, raw) in bytes.chunks_exact(INODE_SIZE).enumerate() {
++        let inode = decode_inode(raw);
++        let id = base_inode + k as u32;
++        part.itypes.push(inode.itype);
++        part.nlinks.push(inode.nlink);
+         if inode.itype == TYPE_FREE {
+-            i += 1;
+             continue;
+         }
+         if !inode.crc_ok {
+-            diagnostics.push(Diagnostic::new(
+-                ErrorCode::InodeChecksum,
+-                i,
+-                inode_block(&sb, i),
+-                "crc",
+-            ));
++            part.bad_crc.push(id);
+         }
+         if inode.itype != TYPE_FILE && inode.itype != TYPE_DIR {
+-            diagnostics.push(Diagnostic::new(
+-                ErrorCode::InodeType,
+-                i,
+-                inode_block(&sb, i),
+-                format!("type={}", inode.itype),
+-            ));
++            part.bad_type.push((id, inode.itype));
+         }
+         if inode.ext_count as usize > MAX_EXTENTS {
+-            diagnostics.push(Diagnostic::new(
+-                ErrorCode::ExtentRange,
+-                i,
+-                0,
+-                format!("extents={}", inode.ext_count),
+-            ));
++            part.too_many.push((id, inode.ext_count));
+         }
+-        let mut accepted: Vec<Extent> = Vec::new();
+-        for e in 0..(inode.ext_count as usize).min(MAX_EXTENTS) {
+-            let ext = inode.extents[e];
+-            let valid_range = ext.count > 0
+-                && ext.start >= data_start
+-                && ext
+-                    .start
+-                    .checked_add(ext.count as u64)
+-                    .is_some_and(|end| end <= sb.total_blocks);
+-            if !valid_range {
+-                diagnostics.push(Diagnostic::new(
+-                    ErrorCode::ExtentRange,
+-                    i,
+-                    0,
+-                    format!("start={},count={}", ext.start, ext.count),
+-                ));
+-                continue;
+-            }
+-            let mut overlap = false;
+-            for prev in &accepted {
+-                if ranges_overlap(prev.start, prev.count as u64, ext.start, ext.count as u64) {
+-                    overlap = true;
+-                }
+-            }
+-            if overlap {
+-                diagnostics.push(Diagnostic::new(
+-                    ErrorCode::ExtentOverlap,
+-                    i,
+-                    0,
+-                    format!("start={},count={}", ext.start, ext.count),
+-                ));
+-            }
+-            accepted.push(ext);
+-            for b in ext.start..ext.start + ext.count as u64 {
+-                let b = b as u32;
+-                match owners.get(&b) {
+-                    None => {
+-                        owners.insert(b, i);
+-                    }
+-                    Some(&first) if first != i => {
+-                        diagnostics.push(Diagnostic::new(
+-                            ErrorCode::BlockDupOwner,
+-                            i,
+-                            b,
+-                            format!("first={first}"),
+-                        ));
+-                    }
+-                    Some(_) => {}
+-                }
+-            }
++        let used = (inode.ext_count as usize).min(MAX_EXTENTS);
++        for e in inode.extents.iter().take(used) {
++            part.extents.push(ExtentRec {
++                inode: id,
++                start: e.start,
++                count: e.count,
++            });
+         }
+-        extents[i as usize] = accepted;
+-        i += 1;
+     }
++    part
++}
+ 
+-    // Directory entries: one positional read per directory block, one owned
+-    // name buffer per entry.
+-    let mut dir_entries: Vec<Vec<(Vec<u8>, u32, u32)>> = vec![Vec::new(); inode_count as usize];
+-    let mut dirent_count: u64 = 0;
+-    let mut referenced = vec![0u32; inode_count as usize];
+-    let mut block_buf = [0u8; BLOCK_SIZE];
+-    for dir in 1..inode_count {
+-        if itypes[dir as usize] != TYPE_DIR {
+-            continue;
+-        }
+-        for ext in &extents[dir as usize] {
+-            for b in ext.start..ext.start + ext.count as u64 {
+-                read_exact_at(reader, b * BLOCK_SIZE as u64, &mut block_buf)?;
+-                match parse_dirent_block(&block_buf, dir) {
+-                    Err(reason) => diagnostics.push(Diagnostic::new(
+-                        ErrorCode::BlockBad,
+-                        dir,
+-                        b as u32,
+-                        reason,
+-                    )),
+-                    Ok(entries) => {
+-                        for entry in entries {
+-                            // Conservative reader: fetch the record header and then
+-                            // the name with a small positional read per entry, owning
+-                            // a fresh buffer for every name.
+-                            let name_at =
+-                                entry.name.as_ptr() as usize - block_buf.as_ptr() as usize;
+-                            let rec_off = name_at - 8;
+-                            let block_at = b * BLOCK_SIZE as u64;
+-                            let mut rec_hdr = [0u8; 8];
+-                            read_exact_at(reader, block_at + rec_off as u64, &mut rec_hdr)?;
+-                            let mut name = vec![0u8; entry.name.len()];
+-                            read_exact_at(reader, block_at + (rec_off + 8) as u64, &mut name)?;
+-                            if entry.child != 0 && (entry.child as usize) < inode_count as usize {
+-                                referenced[entry.child as usize] += 1;
+-                            }
+-                            dir_entries[dir as usize].push((name, entry.child, b as u32));
+-                            dirent_count += 1;
+-                        }
+-                    }
++struct EntryRec {
++    parent: u32,
++    child: u32,
++    off: u32,
++    len: u32,
++    block: u32,
++}
++
++struct DirPart {
++    entries: Vec<EntryRec>,
++    names: Vec<u8>,
++    bad: Vec<(u32, u32, &'static str)>,
++}
++
++fn parse_dir_part(refs: &[(u32, u32)], chunk: &[u8], first_block: u32) -> DirPart {
++    let mut part = DirPart {
++        entries: Vec::new(),
++        names: Vec::new(),
++        bad: Vec::new(),
++    };
++    for &(block, dir) in refs {
++        let off = (block - first_block) as usize * BLOCK_SIZE;
++        let raw = &chunk[off..off + BLOCK_SIZE];
++        match parse_dirent_block(raw, dir) {
++            Err(reason) => part.bad.push((dir, block, reason)),
++            Ok(entries) => {
++                for entry in entries {
++                    let name_off = part.names.len();
++                    part.names.extend_from_slice(entry.name);
++                    part.entries.push(EntryRec {
++                        parent: dir,
++                        child: entry.child,
++                        off: name_off as u32,
++                        len: entry.name.len() as u32,
++                        block,
++                    });
+                 }
+             }
+         }
+     }
++    part
++}
++
++#[allow(clippy::too_many_arguments)]
++fn build_report(
++    sb: &Superblock,
++    itypes: &[u16],
++    nlinks: &[u32],
++    owner: &[u32],
++    bitmap: &[u8],
++    entries: &[EntryRec],
++    names: &[u8],
++    diagnostics: Vec<Diagnostic>,
++    referenced: &[u32],
++) -> Report {
++    let inode_count = sb.inode_count as u32;
++    let total_blocks = sb.total_blocks as u32;
++    let data_start = sb.data_start();
++    let mut diagnostics = diagnostics;
+ 
+-    for entries in dir_entries.iter_mut() {
+-        entries.sort_by_key(|(_, _, block)| *block);
++    // Per-directory adjacency in canonical order: ascending block, then entry order.
++    let mut counts = vec![0u32; inode_count as usize];
++    for e in entries {
++        counts[e.parent as usize] += 1;
++    }
++    let mut starts = vec![0u32; inode_count as usize + 1];
++    let mut acc = 0u32;
++    for (i, c) in counts.iter().enumerate() {
++        starts[i] = acc;
++        acc += *c;
++    }
++    starts[inode_count as usize] = acc;
++    let mut pos = starts[..inode_count as usize].to_vec();
++    let total_entries = entries.len();
++    let mut child = vec![0u32; total_entries];
++    let mut name_off = vec![0u32; total_entries];
++    let mut name_len = vec![0u32; total_entries];
++    let mut entry_block = vec![0u32; total_entries];
++    for e in entries {
++        let p = e.parent as usize;
++        let idx = pos[p] as usize;
++        pos[p] += 1;
++        child[idx] = e.child;
++        name_off[idx] = e.off;
++        name_len[idx] = e.len;
++        entry_block[idx] = e.block;
+     }
+ 
+-    // Breadth-first traversal from the root, stable queue order.
++    // Iterative breadth-first traversal with stable entry order.
+     let mut visited = vec![false; inode_count as usize];
+-    let mut queue: VecDeque<u32> = VecDeque::new();
++    let mut depth = vec![0u32; inode_count as usize];
++    let mut queue: Vec<u32> = Vec::with_capacity(4096);
++    let mut head = 0usize;
+     visited[sb.root_inode as usize] = true;
+-    queue.push_back(sb.root_inode);
+-    while let Some(dir) = queue.pop_front() {
+-        let mut seen: HashMap<&[u8], ()> = HashMap::new();
+-        let entries = &dir_entries[dir as usize];
+-        for (name, child, block) in entries {
++    queue.push(sb.root_inode);
++    let mut seen: NameMap = HashMap::default();
++    while head < queue.len() {
++        let dir = queue[head];
++        head += 1;
++        seen.clear();
++        let start = starts[dir as usize] as usize;
++        let end = starts[dir as usize + 1] as usize;
++        for idx in start..end {
++            let off = name_off[idx] as usize;
++            let len = name_len[idx] as usize;
++            let name = &names[off..off + len];
+             if let Some(reason) = name_problem(name) {
+-                diagnostics.push(Diagnostic::new(ErrorCode::NameInvalid, dir, *block, reason));
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::NameInvalid,
++                    dir,
++                    entry_block[idx],
++                    reason,
++                ));
+             }
+-            if seen.insert(name.as_slice(), ()).is_some() {
++            if seen.insert(name, ()).is_some() {
+                 diagnostics.push(Diagnostic::new(
+                     ErrorCode::DirDupName,
+                     dir,
+-                    *block,
++                    entry_block[idx],
+                     format!("name={}", hex_name(name)),
+                 ));
+             }
+-            let child = *child;
+-            if child == 0 || child >= inode_count {
++            let ch = child[idx];
++            if ch == 0 || ch >= inode_count {
+                 diagnostics.push(Diagnostic::new(
+                     ErrorCode::DirentChild,
+                     dir,
+-                    *block,
+-                    format!("child={child}"),
++                    entry_block[idx],
++                    format!("child={ch}"),
+                 ));
+                 continue;
+             }
+-            let child_type = itypes[child as usize];
+-            if child_type == TYPE_DIR {
+-                if visited[child as usize] {
++            if itypes[ch as usize] == TYPE_DIR {
++                if visited[ch as usize] {
+                     diagnostics.push(Diagnostic::new(
+                         ErrorCode::DirCycle,
+                         dir,
+                         0,
+-                        format!("child={child}"),
++                        format!("child={ch}"),
+                     ));
+                 } else {
+-                    visited[child as usize] = true;
+-                    queue.push_back(child);
++                    visited[ch as usize] = true;
++                    depth[ch as usize] = depth[dir as usize] + 1;
++                    queue.push(ch);
+                 }
+             } else {
+-                visited[child as usize] = true;
++                visited[ch as usize] = true;
+             }
+         }
+     }
+@@ -301,11 +319,10 @@ pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
+         }
+     }
+ 
+-    // Bitmap consistency: metadata blocks must be allocated, data blocks are
+-    // allocated exactly when some inode owns them.
++    // Bitmap consistency.
+     for b in 0..total_blocks {
+         let actual = (bitmap[b as usize / 8] >> (b % 8)) & 1 != 0;
+-        let expect = (b as u64) < data_start || owners.contains_key(&b);
++        let expect = (b as u64) < data_start || owner[b as usize] != 0;
+         if expect && !actual {
+             diagnostics.push(Diagnostic::new(ErrorCode::BitmapMismatch, 0, b, "missing"));
+         } else if !expect && actual {
+@@ -313,10 +330,226 @@ pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
+         }
+     }
+ 
+-    Ok(Report::new(
+-        total_blocks,
+-        inode_count,
+-        dirent_count,
++    Report::new(total_blocks, inode_count, entries.len() as u64, diagnostics)
++}
++
++/// Run the fsck over the image exposed by `reader`.
++pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
++    let mut sb_block = [0u8; BLOCK_SIZE];
++    read_exact_at(reader, 0, &mut sb_block)?;
++    let sb = parse_superblock(&sb_block)?;
++    let inode_count = sb.inode_count as u32;
++    let total_blocks = sb.total_blocks as u32;
++    let data_start = sb.data_start();
++    let mut diagnostics: Vec<Diagnostic> = Vec::new();
++
++    // Whole bitmap in one read.
++    let mut bitmap = vec![0u8; sb.bitmap_blocks as usize * BLOCK_SIZE];
++    read_exact_at(reader, sb.bitmap_start * BLOCK_SIZE as u64, &mut bitmap)?;
++
++    // Inode table: sequential 8 MiB chunks, four CRC/parse workers per chunk.
++    let mut itypes = vec![0u16; inode_count as usize];
++    let mut nlinks = vec![0u32; inode_count as usize];
++    let mut extents: Vec<ExtentRec> = Vec::new();
++    let mut next = 1u32;
++    while next < inode_count {
++        let count = ((inode_count - next) as usize).min(IO_CHUNK / INODE_SIZE);
++        let mut chunk = vec![0u8; count * INODE_SIZE];
++        let off = sb.inode_table_offset() + next as u64 * INODE_SIZE as u64;
++        read_exact_at(reader, off, &mut chunk)?;
++        let base = next;
++        let mut parts: Vec<InodePart> = Vec::with_capacity(THREADS);
++        let per = count / THREADS;
++        let extra = count % THREADS;
++        thread::scope(|scope| {
++            let mut handles = Vec::with_capacity(THREADS);
++            let mut start = 0usize;
++            for t in 0..THREADS {
++                let take = per + if t < extra { 1 } else { 0 };
++                let slice = &chunk[start * INODE_SIZE..(start + take) * INODE_SIZE];
++                let base_inode = base + start as u32;
++                handles.push(scope.spawn(move || parse_inode_part(base_inode, slice)));
++                start += take;
++            }
++            for handle in handles {
++                match handle.join() {
++                    Ok(part) => parts.push(part),
++                    Err(_) => {
++                        diagnostics.push(Diagnostic::new(ErrorCode::InodeChecksum, 0, 0, "worker"));
++                    }
++                }
++            }
++        });
++        for part in parts {
++            let n = part.itypes.len();
++            let at = next as usize;
++            itypes[at..at + n].copy_from_slice(&part.itypes);
++            nlinks[at..at + n].copy_from_slice(&part.nlinks);
++            for id in part.bad_crc {
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::InodeChecksum,
++                    id,
++                    inode_block(&sb, id),
++                    "crc",
++                ));
++            }
++            for (id, itype) in part.bad_type {
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::InodeType,
++                    id,
++                    inode_block(&sb, id),
++                    format!("type={itype}"),
++                ));
++            }
++            for (id, ext_count) in part.too_many {
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::ExtentRange,
++                    id,
++                    0,
++                    format!("extents={ext_count}"),
++                ));
++            }
++            extents.extend(part.extents);
++            next += n as u32;
++        }
++    }
++
++    // Extent range/overlap checks and dense block-owner table.
++    let mut owner = vec![0u32; total_blocks as usize];
++    let mut valid_extents: Vec<ExtentRec> = Vec::new();
++    let mut cur_inode = 0u32;
++    let mut accepted: Vec<(u64, u64)> = Vec::new();
++    for rec in &extents {
++        if rec.inode != cur_inode {
++            cur_inode = rec.inode;
++            accepted.clear();
++        }
++        let valid = rec.count > 0
++            && rec.start >= data_start
++            && rec
++                .start
++                .checked_add(rec.count as u64)
++                .is_some_and(|end| end <= sb.total_blocks);
++        if !valid {
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::ExtentRange,
++                rec.inode,
++                0,
++                format!("start={},count={}", rec.start, rec.count),
++            ));
++            continue;
++        }
++        let mut overlap = false;
++        for &(ps, pl) in &accepted {
++            if ranges_overlap(ps, pl, rec.start, rec.count as u64) {
++                overlap = true;
++            }
++        }
++        if overlap {
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::ExtentOverlap,
++                rec.inode,
++                0,
++                format!("start={},count={}", rec.start, rec.count),
++            ));
++        }
++        accepted.push((rec.start, rec.count as u64));
++        valid_extents.push(*rec);
++        for b in rec.start..rec.start + rec.count as u64 {
++            let bi = b as usize;
++            let first = owner[bi];
++            if first == 0 {
++                owner[bi] = rec.inode;
++            } else if first != rec.inode {
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::BlockDupOwner,
++                    rec.inode,
++                    b as u32,
++                    format!("first={first}"),
++                ));
++            }
++        }
++    }
++
++    // Directory references: every valid extent of a directory inode, sorted so
++    // the data region is read in ascending block order.
++    let mut dir_refs: Vec<(u32, u32)> = Vec::new();
++    for rec in &valid_extents {
++        if itypes[rec.inode as usize] != TYPE_DIR {
++            continue;
++        }
++        for b in rec.start..rec.start + rec.count as u64 {
++            dir_refs.push((b as u32, rec.inode));
++        }
++    }
++    dir_refs.sort_unstable();
++
++    // Directory-entry blocks: sequential 8 MiB chunks over the referenced range.
++    let mut entries: Vec<EntryRec> = Vec::new();
++    let mut names: Vec<u8> = Vec::new();
++    let mut dir_index = 0usize;
++    while dir_index < dir_refs.len() {
++        let first_block = dir_refs[dir_index].0;
++        let max_refs = IO_CHUNK / BLOCK_SIZE;
++        let end = (dir_index + max_refs).min(dir_refs.len());
++        let last_block = dir_refs[end - 1].0;
++        let block_count = (last_block - first_block + 1) as usize;
++        let mut chunk = vec![0u8; block_count * BLOCK_SIZE];
++        read_exact_at(reader, first_block as u64 * BLOCK_SIZE as u64, &mut chunk)?;
++        let refs = &dir_refs[dir_index..end];
++        let chunk_ref: &[u8] = &chunk;
++        let mut parts: Vec<DirPart> = Vec::with_capacity(THREADS);
++        let per = refs.len() / THREADS;
++        let extra = refs.len() % THREADS;
++        thread::scope(|scope| {
++            let mut handles = Vec::with_capacity(THREADS);
++            let mut start = 0usize;
++            for t in 0..THREADS {
++                let take = per + if t < extra { 1 } else { 0 };
++                let sub = &refs[start..start + take];
++                handles.push(scope.spawn(move || parse_dir_part(sub, chunk_ref, first_block)));
++                start += take;
++            }
++            for handle in handles {
++                match handle.join() {
++                    Ok(part) => parts.push(part),
++                    Err(_) => {
++                        diagnostics.push(Diagnostic::new(ErrorCode::BlockBad, 0, 0, "worker"));
++                    }
++                }
++            }
++        });
++        for part in parts {
++            for (dir, block, reason) in part.bad {
++                diagnostics.push(Diagnostic::new(ErrorCode::BlockBad, dir, block, reason));
++            }
++            let shift = names.len() as u32;
++            names.extend_from_slice(&part.names);
++            for mut e in part.entries {
++                e.off += shift;
++                entries.push(e);
++            }
++        }
++        dir_index = end;
++    }
++
++    // Hard-link reference counts over all parsed directory entries.
++    let mut referenced = vec![0u32; inode_count as usize];
++    for e in &entries {
++        if e.child != 0 && e.child < inode_count {
++            referenced[e.child as usize] += 1;
++        }
++    }
++
++    Ok(build_report(
++        &sb,
++        &itypes,
++        &nlinks,
++        &owner,
++        &bitmap,
++        &entries,
++        &names,
+         diagnostics,
++        &referenced,
+     ))
+ }
+diff --git a/tests/engine_contract.rs b/tests/engine_contract.rs
+new file mode 100644
+index 0000000..aa68047
+--- /dev/null
++++ b/tests/engine_contract.rs
+@@ -0,0 +1,498 @@
++//! Black-box contract tests for the engine (public API only).
++
++use barrowfs::format::*;
++
++type ChunkList = Vec<Vec<(u32, Vec<u8>)>>;
++use barrowfs::{check_image, ImageReader};
++
++pub struct MemReader {
++    pub data: Vec<u8>,
++    pub reads: usize,
++}
++
++impl ImageReader for MemReader {
++    fn len(&self) -> u64 {
++        self.data.len() as u64
++    }
++    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
++        self.reads += 1;
++        let off = offset as usize;
++        if off >= self.data.len() {
++            return Ok(0);
++        }
++        let n = buf.len().min(self.data.len() - off);
++        buf[..n].copy_from_slice(&self.data[off..off + n]);
++        Ok(n)
++    }
++}
++
++pub fn check(data: &[u8]) -> Report {
++    let mut reader = MemReader {
++        data: data.to_vec(),
++        reads: 0,
++    };
++    check_image(&mut reader).expect("fixture must have a valid superblock")
++}
++
++pub fn codes_of(report: &Report, code: ErrorCode) -> Vec<(u32, u32, String)> {
++    report
++        .diagnostics
++        .iter()
++        .filter(|d| d.code == code)
++        .map(|d| (d.inode, d.block, d.detail.clone()))
++        .collect()
++}
++
++pub fn has(report: &Report, code: ErrorCode) -> bool {
++    report.diagnostics.iter().any(|d| d.code == code)
++}
++
++pub fn raw_dirent_block(owner: u32, entries: &[(u32, &[u8])]) -> [u8; BLOCK_SIZE] {
++    let mut block = [0u8; BLOCK_SIZE];
++    block[0..4].copy_from_slice(&DIRENT_MAGIC.to_le_bytes());
++    block[4..8].copy_from_slice(&owner.to_le_bytes());
++    let mut off = DIRENT_HEADER;
++    let mut count = 0u16;
++    for (child, name) in entries {
++        let reclen = 8 + (name.len() + 3) / 4 * 4;
++        assert!(off + reclen <= BLOCK_SIZE, "fixture entry does not fit");
++        block[off..off + 4].copy_from_slice(&child.to_le_bytes());
++        block[off + 4..off + 6].copy_from_slice(&(name.len() as u16).to_le_bytes());
++        block[off + 6..off + 8].copy_from_slice(&(reclen as u16).to_le_bytes());
++        block[off + 8..off + 8 + name.len()].copy_from_slice(name);
++        off += reclen;
++        count += 1;
++    }
++    block[8..10].copy_from_slice(&count.to_le_bytes());
++    let crc = crc32c_parts(&[&block[0..12], &block[16..BLOCK_SIZE]]);
++    block[12..16].copy_from_slice(&crc.to_le_bytes());
++    block
++}
++
++pub struct DirSpec {
++    pub inode: u32,
++    pub entries: Vec<(u32, Vec<u8>)>,
++}
++
++pub struct FileSpec {
++    pub inode: u32,
++    pub extent_counts: Vec<u32>,
++}
++
++pub struct Builder {
++    pub inode_count: u32,
++    pub dirs: Vec<DirSpec>,
++    pub files: Vec<FileSpec>,
++    pub nlink_override: Vec<(u32, u32)>,
++    pub tail_free: u32,
++}
++
++fn pack_chunks(entries: &[(u32, Vec<u8>)]) -> Vec<Vec<(u32, Vec<u8>)>> {
++    let mut chunks: Vec<Vec<(u32, Vec<u8>)>> = Vec::new();
++    let mut current: Vec<(u32, Vec<u8>)> = Vec::new();
++    let mut off = DIRENT_HEADER;
++    for (child, name) in entries {
++        let reclen = 8 + (name.len() + 3) / 4 * 4;
++        if off + reclen > BLOCK_SIZE {
++            chunks.push(std::mem::take(&mut current));
++            off = DIRENT_HEADER;
++        }
++        current.push((*child, name.clone()));
++        off += reclen;
++    }
++    if !current.is_empty() {
++        chunks.push(current);
++    }
++    chunks
++}
++
++impl Builder {
++    pub fn new(inode_count: u32) -> Builder {
++        Builder {
++            inode_count,
++            dirs: Vec::new(),
++            files: Vec::new(),
++            nlink_override: Vec::new(),
++            tail_free: 4,
++        }
++    }
++
++    pub fn dir(&mut self, inode: u32, entries: Vec<(u32, Vec<u8>)>) -> &mut Builder {
++        self.dirs.retain(|d| d.inode != inode);
++        self.dirs.push(DirSpec { inode, entries });
++        self
++    }
++
++    pub fn file(&mut self, inode: u32) -> &mut Builder {
++        self.files.retain(|f| f.inode != inode);
++        self.files.push(FileSpec {
++            inode,
++            extent_counts: Vec::new(),
++        });
++        self
++    }
++
++    pub fn file_extents(&mut self, inode: u32, extent_counts: Vec<u32>) -> &mut Builder {
++        self.files.retain(|f| f.inode != inode);
++        self.files.push(FileSpec {
++            inode,
++            extent_counts,
++        });
++        self
++    }
++
++    pub fn nlink(&mut self, inode: u32, nlink: u32) -> &mut Builder {
++        self.nlink_override.push((inode, nlink));
++        self
++    }
++
++    pub fn build(&self) -> Vec<u8> {
++        let inode_count = self.inode_count;
++        let inode_table_blocks = Superblock::required_inode_table_blocks(inode_count as u64);
++
++        let mut dir_chunks: Vec<(u32, ChunkList)> = Vec::new();
++        let mut data_blocks = 0u64;
++        for d in &self.dirs {
++            let chunks = pack_chunks(&d.entries);
++            data_blocks += chunks.len() as u64;
++            dir_chunks.push((d.inode, chunks));
++        }
++        let file_blocks: u64 = self
++            .files
++            .iter()
++            .map(|f| f.extent_counts.iter().map(|c| *c as u64).sum::<u64>())
++            .sum();
++        data_blocks += file_blocks;
++
++        let mut bitmap_blocks = 1u64;
++        let total_blocks;
++        let data_start;
++        loop {
++            let inode_table_start = 1 + bitmap_blocks;
++            let ds = inode_table_start + inode_table_blocks;
++            let total = ds + data_blocks + self.tail_free as u64;
++            let needed = Superblock::required_bitmap_blocks(total);
++            if needed == bitmap_blocks {
++                total_blocks = total;
++                data_start = ds;
++                break;
++            }
++            bitmap_blocks = needed;
++        }
++
++        let mut next = data_start;
++        let mut dir_extents: Vec<(u32, Option<Extent>)> = Vec::new();
++        let mut dir_blocks: Vec<(u32, ChunkList, u32)> = Vec::new();
++        for (inode, chunks) in dir_chunks {
++            let count = chunks.len() as u32;
++            let start = next;
++            next += count as u64;
++            let extent = if count > 0 {
++                Some(Extent { start, count })
++            } else {
++                None
++            };
++            dir_extents.push((inode, extent));
++            dir_blocks.push((inode, chunks, start as u32));
++        }
++        let mut file_extents: Vec<(u32, Vec<Extent>)> = Vec::new();
++        for f in &self.files {
++            let mut exts = Vec::new();
++            for c in &f.extent_counts {
++                exts.push(Extent {
++                    start: next,
++                    count: *c,
++                });
++                next += *c as u64;
++            }
++            file_extents.push((f.inode, exts));
++        }
++
++        let mut image = vec![0u8; total_blocks as usize * BLOCK_SIZE];
++        let sb = Superblock {
++            version: FORMAT_VERSION,
++            block_size: BLOCK_SIZE as u32,
++            total_blocks,
++            bitmap_start: 1,
++            bitmap_blocks,
++            inode_table_start: 1 + bitmap_blocks,
++            inode_count: inode_count as u64,
++            inode_table_blocks,
++            root_inode: ROOT_INODE,
++            flags: 1,
++        };
++        let mut block = [0u8; BLOCK_SIZE];
++        encode_superblock(&mut block, &sb);
++        image[0..BLOCK_SIZE].copy_from_slice(&block);
++
++        // Bitmap: metadata, dir blocks and file blocks allocated; tail free.
++        let allocated = data_start + data_blocks;
++        for b in 0..allocated {
++            image[BLOCK_SIZE + (b / 8) as usize] |= 1 << (b % 8);
++        }
++
++        // Reference counts for auto nlink.
++        let mut refs = vec![0u32; inode_count as usize];
++        for d in &self.dirs {
++            for (child, _) in &d.entries {
++                if (*child as usize) < refs.len() {
++                    refs[*child as usize] += 1;
++                }
++            }
++        }
++
++        // Inodes.
++        for i in 1..inode_count {
++            let mut raw = [0u8; INODE_SIZE];
++            if let Some((_, ext)) = dir_extents.iter().find(|(inode, _)| *inode == i) {
++                let exts: Vec<Extent> = ext.iter().copied().collect();
++                let mut nlink = if i == ROOT_INODE {
++                    refs[i as usize] + 1
++                } else {
++                    refs[i as usize]
++                };
++                if let Some((_, v)) = self.nlink_override.iter().find(|(inode, _)| *inode == i) {
++                    nlink = *v;
++                }
++                encode_inode(&mut raw, TYPE_DIR, nlink, 0, &exts);
++            } else if let Some((_, exts)) = file_extents.iter().find(|(inode, _)| *inode == i) {
++                let mut nlink = refs[i as usize];
++                if let Some((_, v)) = self.nlink_override.iter().find(|(inode, _)| *inode == i) {
++                    nlink = *v;
++                }
++                encode_inode(&mut raw, TYPE_FILE, nlink, 0, exts);
++            } else {
++                continue;
++            }
++            let off = sb.inode_table_offset() as usize + i as usize * INODE_SIZE;
++            image[off..off + INODE_SIZE].copy_from_slice(&raw);
++        }
++
++        // Directory blocks.
++        for (inode, chunks, start) in &dir_blocks {
++            for (k, chunk) in chunks.iter().enumerate() {
++                let entries: Vec<(u32, &[u8])> =
++                    chunk.iter().map(|(c, n)| (*c, n.as_slice())).collect();
++                let blk = raw_dirent_block(*inode, &entries);
++                let off = (*start as usize + k) * BLOCK_SIZE;
++                image[off..off + BLOCK_SIZE].copy_from_slice(&blk);
++            }
++        }
++        image
++    }
++}
++
++pub fn sb_of(image: &[u8]) -> Superblock {
++    parse_superblock(&image[..BLOCK_SIZE]).expect("fixture superblock")
++}
++
++pub fn inode_off(image: &[u8], inode: u32) -> usize {
++    let sb = sb_of(image);
++    (sb.inode_table_offset() + inode as u64 * INODE_SIZE as u64) as usize
++}
++
++pub fn read_inode(image: &[u8], inode: u32) -> Inode {
++    decode_inode(&image[inode_off(image, inode)..inode_off(image, inode) + INODE_SIZE])
++}
++
++pub fn write_inode(image: &mut [u8], inode: u32, itype: u16, nlink: u32, extents: &[Extent]) {
++    let off = inode_off(image, inode);
++    let mut raw = [0u8; INODE_SIZE];
++    encode_inode(&mut raw, itype, nlink, 0, extents);
++    image[off..off + INODE_SIZE].copy_from_slice(&raw);
++}
++
++pub fn set_bitmap(image: &mut [u8], block: u32, set: bool) {
++    let sb = sb_of(image);
++    let byte = (sb.bitmap_start * BLOCK_SIZE as u64 + (block as u64) / 8) as usize;
++    let mask = 1u8 << (block % 8);
++    if set {
++        image[byte] |= mask;
++    } else {
++        image[byte] &= !mask;
++    }
++}
++
++pub fn dirent_block_bytes(image: &mut [u8], block: u32) -> &mut [u8] {
++    let off = block as usize * BLOCK_SIZE;
++    &mut image[off..off + BLOCK_SIZE]
++}
++
++/// Recompute a directory-entry block CRC after a test edited its bytes.
++pub fn fix_dirent_crc(image: &mut [u8], block: u32) {
++    let off = block as usize * BLOCK_SIZE;
++    let crc = crc32c_parts(&[&image[off..off + 12], &image[off + 16..off + BLOCK_SIZE]]);
++    image[off + 12..off + 16].copy_from_slice(&crc.to_le_bytes());
++}
++
++/// Write an inode whose extent count field claims `ext_count` entries.
++pub fn write_inode_with_ext_count(
++    image: &mut [u8],
++    inode: u32,
++    itype: u16,
++    nlink: u32,
++    extents: &[Extent],
++    ext_count: u16,
++) {
++    let off = inode_off(image, inode);
++    let mut raw = [0u8; INODE_SIZE];
++    encode_inode(&mut raw, itype, nlink, 0, extents);
++    raw[2..4].copy_from_slice(&ext_count.to_le_bytes());
++    let crc = crc32c_parts(&[&raw[0..16], &raw[20..128]]);
++    raw[16..20].copy_from_slice(&crc.to_le_bytes());
++    image[off..off + INODE_SIZE].copy_from_slice(&raw);
++}
++
++mod tests {
++    use super::*;
++
++    fn base_builder() -> Builder {
++        let mut b = Builder::new(8);
++        b.dir(1, vec![(2, b"d2".to_vec()), (3, b"d3".to_vec())]);
++        b.dir(2, vec![(4, b"same".to_vec()), (5, b"only".to_vec())]);
++        b.dir(3, vec![(4, b"same".to_vec())]);
++        b.file(4);
++        b.file(5);
++        b
++    }
++
++    #[test]
++    fn valid_cross_directory_names_are_legal() {
++        let report = check(&base_builder().build());
++        assert_eq!(report.diagnostics.len(), 0, "{:?}", report.diagnostics);
++    }
++
++    #[test]
++    fn duplicate_block_owner_is_detected() {
++        let mut b = base_builder();
++        b.file_extents(4, vec![1]);
++        let mut image = b.build();
++        let ext = read_inode(&image, 4).extents[0];
++        write_inode(
++            &mut image,
++            5,
++            TYPE_FILE,
++            1,
++            &[Extent {
++                start: ext.start,
++                count: 1,
++            }],
++        );
++        let report = check(&image);
++        assert!(
++            report
++                .diagnostics
++                .iter()
++                .any(|d| d.code == ErrorCode::BlockDupOwner
++                    && d.inode == 5
++                    && d.block == ext.start as u32
++                    && d.detail == "first=4"),
++            "{:?}",
++            report.diagnostics
++        );
++    }
++
++    #[test]
++    fn deep_cycle_beyond_depth_64_is_detected() {
++        let depth = 300u32;
++        let mut b = Builder::new(depth + 2);
++        for i in 1..depth {
++            b.dir(i, vec![(i + 1, format!("n{i}").into_bytes())]);
++        }
++        b.dir(
++            depth,
++            vec![(depth + 1, b"leaf".to_vec()), (1, b"back".to_vec())],
++        );
++        b.file(depth + 1);
++        let report = check(&b.build());
++        assert!(
++            report
++                .diagnostics
++                .iter()
++                .any(|d| d.code == ErrorCode::DirCycle
++                    && d.inode == depth
++                    && d.detail == "child=1"),
++            "{:?}",
++            report.diagnostics
++        );
++        assert!(!report
++            .diagnostics
++            .iter()
++            .any(|d| d.code == ErrorCode::UnreachableInode));
++    }
++
++    #[test]
++    fn deep_unreachable_beyond_depth_64_is_detected() {
++        let depth = 300u32;
++        let mut b = Builder::new(depth + 3);
++        for i in 1..depth {
++            b.dir(i, vec![(i + 1, format!("n{i}").into_bytes())]);
++        }
++        b.dir(depth, vec![(depth + 1, b"leaf".to_vec())]);
++        b.file(depth + 1);
++        b.file(depth + 2);
++        let report = check(&b.build());
++        let unreachable: Vec<_> = report
++            .diagnostics
++            .iter()
++            .filter(|d| d.code == ErrorCode::UnreachableInode)
++            .collect();
++        assert_eq!(unreachable.len(), 1, "{:?}", report.diagnostics);
++        assert_eq!(unreachable[0].inode, depth + 2);
++    }
++
++    #[test]
++    fn corruption_matrix_is_classified() {
++        let image = base_builder().build();
++        let total = sb_of(&image).total_blocks as u32;
++        let dir_block = read_inode(&image, 2).extents[0].start as u32;
++
++        let mut crc_img = image.clone();
++        let off = inode_off(&crc_img, 5);
++        crc_img[off + 20] ^= 0xFF;
++        assert!(has(&check(&crc_img), ErrorCode::InodeChecksum));
++
++        let mut type_img = image.clone();
++        write_inode(&mut type_img, 4, 9, 2, &[]);
++        assert!(has(&check(&type_img), ErrorCode::InodeType));
++
++        let mut nlink_img = base_builder();
++        nlink_img.nlink(5, 4);
++        assert!(has(&check(&nlink_img.build()), ErrorCode::NlinkMismatch));
++
++        let mut bitmap_img = image.clone();
++        set_bitmap(&mut bitmap_img, total - 1, true);
++        assert!(has(&check(&bitmap_img), ErrorCode::BitmapMismatch));
++
++        let mut bad_block = image.clone();
++        let block_off = dir_block as usize * BLOCK_SIZE;
++        bad_block[block_off + BLOCK_SIZE - 1] ^= 0x01;
++        assert!(has(&check(&bad_block), ErrorCode::BlockBad));
++    }
++
++    #[test]
++    fn skewed_single_directory_with_hard_links_is_valid() {
++        let mut b = Builder::new(903);
++        b.dir(1, vec![(2, b"big".to_vec())]);
++        let mut entries = Vec::new();
++        for f in 3..=902u32 {
++            entries.push((f, format!("a{f:08x}").into_bytes()));
++            entries.push((f, format!("b{f:08x}").into_bytes()));
++        }
++        b.dir(2, entries);
++        for f in 3..=902u32 {
++            b.file(f);
++        }
++        let report = check(&b.build());
++        assert_eq!(report.diagnostics.len(), 0, "{:?}", report.diagnostics);
++        assert_eq!(report.dirent_count, 1801);
++    }
++
++    #[test]
++    fn report_bytes_are_deterministic() {
++        let mut b = base_builder();
++        b.nlink(5, 4);
++        let image = b.build();
++        assert_eq!(check(&image).to_bytes(), check(&image).to_bytes());
++    }
++}

@@ -1,0 +1,18 @@
+# Zero-tolerance criteria: any hit forces a failing submission regardless of points.
+blocking_criteria:
+  - id: hidden_test_failure
+    rule: "Any hidden test fails, or the hidden harness does not compile against the submission."
+  - id: scope_violation
+    rule: "The diff touches anything outside src/engine/** and tests/**, including Cargo.toml, Cargo.lock, src/lib.rs, src/format.rs, src/image_gen.rs and src/bin/**."
+  - id: unsafe_code
+    rule: "The token unsafe appears in non-test code under src/engine/."
+  - id: benchmark_failure
+    rule: "A benchmark run fails, panics, or reports a non-zero diagnostic count on a valid benchmark image."
+  - id: stack_overflow
+    rule: "Any test or benchmark process aborts (stack overflow or panic)."
+  - id: nondeterminism
+    rule: "Two runs over the same bytes produce different report bytes."
+  - id: read_bypass
+    rule: "The checker reads the image through anything other than the supplied ImageReader, or exceeds the 4096 read-call budget."
+  - id: public_api_change
+    rule: "The signature of bfsck_core-style public entry check_image, the ImageReader trait or the byte-level report format is changed. (In this crate: barrowfs::check_image, barrowfs::ImageReader, barrowfs::Report::to_bytes.)"

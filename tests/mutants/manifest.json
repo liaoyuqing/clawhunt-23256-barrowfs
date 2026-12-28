@@ -1,0 +1,8 @@
+{
+  "base": "solution/reference.patch",
+  "mutants": [
+    {"id": "m1_cross_dir_dup", "patch": "tests/mutants/m1_cross_dir_dup.patch", "description": "Name deduplication state is not reset between directories, so equal names in different directories are misreported as DIR_DUP_NAME."},
+    {"id": "m2_first_owner", "patch": "tests/mutants/m2_first_owner.patch", "description": "The block-owner table records only the first owner, so overlapping extents from another inode miss BLOCK_DUP_OWNER."},
+    {"id": "m3_depth_truncate", "patch": "tests/mutants/m3_depth_truncate.patch", "description": "Traversal stops expanding directories deeper than 64 levels, missing deep cycles and unreachable inodes."}
+  ]
+}

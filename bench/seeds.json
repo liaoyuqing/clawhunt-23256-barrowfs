@@ -1,0 +1,41 @@
+{
+  "seed": 1,
+  "generator": "environment/src/image_gen.rs (the grader compiles an identical private copy from tools/eval/gen/image_gen.rs)",
+  "presets": {
+    "mixed": {
+      "inodes": 1000000,
+      "dirents": 3000000,
+      "total_blocks": 81262,
+      "bytes": 332816384
+    },
+    "skewed": {
+      "inodes": 304002,
+      "dirents": 504000,
+      "total_blocks": 16453,
+      "bytes": 67358720,
+      "features": [
+        "4000-level directory chain",
+        "single directory with 500000 entries",
+        "40% extra hard links (200000 of 500000 entries are second links)"
+      ]
+    },
+    "tiny": {
+      "inodes": 64,
+      "dirents": 65,
+      "total_blocks": 16,
+      "bytes": 32768
+    }
+  },
+  "measurement": {
+    "warmup_rounds": 1,
+    "measured_rounds": 5,
+    "order": "alternating baseline and arm, order flipped each round",
+    "statistic": "median elapsed_ms"
+  },
+  "limits": {
+    "mixed_ratio_max": 0.2,
+    "skewed_ratio_max": 0.25,
+    "read_calls_max": 4096,
+    "peak_rss_kb_max": 1048576
+  }
+}

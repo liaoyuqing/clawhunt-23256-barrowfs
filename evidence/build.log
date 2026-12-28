@@ -1,0 +1,47 @@
+# Commands run from the repository root with CARGO_TARGET_DIR set; artifact paths are shown as <cargo-target>.
+rustc: rustc 1.85.0 (4d91de4e4 2025-02-17)
+cargo: cargo 1.85.0 (d73d2caf9 2024-12-31)
+== cargo build --release --offline --locked (environment/) ==
+   Compiling barrowfs v0.1.0 (<repo>\environment)
+    Finished `release` profile [optimized] target(s) in 9.53s
+== cargo test --release --offline --locked (environment/) ==
+   Compiling barrowfs v0.1.0 (<repo>\environment)
+    Finished `release` profile [optimized] target(s) in 3.01s
+     Running unittests src\lib.rs (<cargo-target>\release\deps\barrowfs-11bb66f1b85244ea.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bfsck.rs (<cargo-target>\release\deps\bfsck-91d651d574670c9f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bfsgen.rs (<cargo-target>\release\deps\bfsgen-0eb58e8c6dc9922b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\public.rs (<cargo-target>\release\deps\public-cf7d7ba7219a4575.exe)
+
+running 4 tests
+test inode_checksum_corruption_is_detected ... ok
+test report_bytes_are_repeatable ... ok
+test tiny_image_has_no_diagnostics ... ok
+test bitmap_extra_bit_is_detected ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests barrowfs
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+== cargo fmt --check ==
+== cargo clippy --release --all-targets -- -D warnings ==
+    Checking barrowfs v0.1.0 (<repo>\environment)
+    Finished `release` profile [optimized] target(s) in 3.24s

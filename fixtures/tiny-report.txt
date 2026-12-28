@@ -1,0 +1,4 @@
+BARROWFS-FSCK-REPORT v1
+blocks 16 inodes 64 dirents 65
+diagnostics 0
+repair 0

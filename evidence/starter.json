@@ -1,0 +1,14 @@
+{
+  "arm": "starter",
+  "patch": null,
+  "score": {"code_quality": 20, "test_quality": 13, "scope": 5, "style": 10, "performance": 5, "total": 53},
+  "pass": false,
+  "blocking": [],
+  "tests": {"own": {"ok": true, "passed": 4, "failed": 0, "failed_names": []}, "hidden": {"ok": true, "passed": 22, "failed": 0, "failed_names": [], "targets": {"hidden_contract": {"ok": true, "passed": 15, "failed": 0}, "hidden_deep": {"ok": true, "passed": 4, "failed": 0}, "hidden_determinism": {"ok": true, "passed": 3, "failed": 0}}}},
+  "style": {"fmt_ok": true, "clippy_ok": true},
+  "engine_scan": {"unsafe": false, "panic_tokens": false},
+  "scope": {"ok": true, "changed_files": []},
+  "mutation_tests": {"killed": 1, "kills": [{"id": "m1_cross_dir_dup", "killed": true, "compile_failed": false, "failed_tests": ["tiny_image_has_no_diagnostics", "report_bytes_are_repeatable"]}, {"id": "m2_first_owner", "killed": false, "compile_failed": false, "failed_tests": []}, {"id": "m3_depth_truncate", "killed": false, "compile_failed": false, "failed_tests": []}]},
+  "perf": {"images": [{"image": "mixed", "baseline_median_ms": 18177.427, "arm_median_ms": 18177.427, "ratio": 1.0000, "ratio_max": 0.20, "passed": false, "arm_read_calls": 7050003, "arm_peak_rss_kb": 276124, "diagnostics": 0, "rounds": []}, {"image": "skewed", "baseline_median_ms": 2812.891, "arm_median_ms": 2812.891, "ratio": 1.0000, "ratio_max": 0.25, "passed": false, "arm_read_calls": 1318945, "arm_peak_rss_kb": 81748, "diagnostics": 0, "rounds": []}], "limits": {"read_calls_max": 4096, "rss_max_kb": 1048576, "mixed_ratio_max": 0.20, "skewed_ratio_max": 0.25}, "read_calls_ok": false, "rss_ok": true},
+  "evidence_dir": "evidence"
+}
