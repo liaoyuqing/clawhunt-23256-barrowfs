@@ -1,0 +1,59 @@
+{
+  "trial_id": "model-trial-23256",
+  "candidate": "candidate.patch",
+  "model": {
+    "provider": "opencode2738215720",
+    "model_id": "deepseek-v4.1-flash",
+    "display_name": "DeepSeek V4.1 Flash",
+    "invocation": "fresh-context subagent of the delivery agent, no prior conversation or task knowledge"
+  },
+  "context": {
+    "workspace": "isolated copy containing only TRIAL.md, instruction.md and the starter crate under environment/",
+    "withheld": [
+      "solution/reference.patch",
+      "tests/hidden",
+      "tools/eval",
+      "tests/mutants",
+      "evidence",
+      "rubric internal grader code"
+    ],
+    "network_isolation": "not physically enforced; the agent was instructed not to use the network and no network tool use was observed",
+    "time_limit_minutes": 120,
+    "started_at_approx": "2026-12-29T03:28:00+08:00",
+    "finished_at_approx": "2026-12-29T04:19:00+08:00",
+    "elapsed_minutes_approx": 51
+  },
+  "input": {
+    "files": [
+      "environment/Cargo.lock",
+      "environment/Cargo.toml",
+      "environment/Dockerfile",
+      "environment/src/bin/bfsck.rs",
+      "environment/src/bin/bfsgen.rs",
+      "environment/src/engine/mod.rs",
+      "environment/src/format.rs",
+      "environment/src/image_gen.rs",
+      "environment/src/lib.rs",
+      "environment/tests/public.rs",
+      "instruction.md"
+    ],
+    "file_count": 11,
+    "digest_algo": "sha256 truncated to 16 hex over sorted lines 'relpath' + per-file sha256 hex",
+    "digest16": "6e30d8511668168c",
+    "note": "digest covers the published starter + final instruction.md. The trial snapshot differed only in tests/public.rs (the agent added a unique temp-filename fix for a parallel-test race; the same fix is already in the published starter) and a later one-line Make-exit clarification in instruction.md."
+  },
+  "deliverable": {
+    "patch": "evidence/model-trial/candidate.patch",
+    "files_changed": [
+      "src/engine/mod.rs",
+      "tests/engine_contract.rs"
+    ],
+    "omitted": "tests/public.rs temp-filename change (already present in the published starter)",
+    "raw_answer": "evidence/model-trial/raw-answer.md"
+  },
+  "result": {
+    "grader_output": "evidence/model-trial/score.json",
+    "rerun_log": "evidence/model-trial/rerun.log",
+    "summary": "see score.json; the same candidate.patch is scored with the same grader and gate as every arm"
+  }
+}

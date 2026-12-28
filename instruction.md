@@ -159,6 +159,7 @@ make test                          # public tests
 make gen-tiny                      # fixture image + report
 ./environment/target/release/bfsck fixtures/tiny.img
 make eval ARM=starter              # expected: functional pass, performance fail
+                                   # (the grader exits 1; GNU make reports 2 for a failed recipe)
 make eval ARM=reference            # expected: all pass (exit 0)
 make eval ARM=candidate CAND=path/to/candidate.patch
 make mutants                       # writes evidence/mutants.json

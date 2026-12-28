@@ -1,0 +1,9 @@
+barrowfs-grader.exe : [grader] mutant m1_cross_dir_dup: before=e72bd606 after=b78d56b9 killed=true failed=["same_name_i
+n_different_directories_is_legal", "valid_image_has_zero_diagnostics"]
+ 
+[grader] mutant m2_first_owner: before=e72bd606 after=b42e5cc9 killed=true failed=["duplicate_block_owner_is_reported_w
+ith_first_owner"]
+[grader] mutant m3_depth_truncate: before=e72bd606 after=50fcb304 killed=true failed=["deep_chain_of_5000_is_valid_and_
+iterative", "deep_chain_with_hard_links_remains_valid", "deep_cycle_is_found_below_depth_64", "unreachable_inode_is_fou
+nd_beyond_depth_64"]
+[grader] mutants all_caught=true -> evidence/mutants.json

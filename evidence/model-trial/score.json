@@ -1,0 +1,14 @@
+{
+  "arm": "candidate",
+  "patch": {"patch": "evidence/model-trial/candidate.patch", "patch_applied": true, "changed_files": ["src/engine/mod.rs", "tests/engine_contract.rs"], "engine_crc_before": "d1f4cc77", "engine_crc_after": "575fb2c0"},
+  "score": {"code_quality": 20, "test_quality": 20, "scope": 5, "style": 10, "performance": 45, "total": 100},
+  "pass": true,
+  "blocking": [],
+  "tests": {"own": {"ok": true, "passed": 15, "failed": 0, "failed_names": []}, "hidden": {"ok": true, "passed": 22, "failed": 0, "failed_names": [], "targets": {"hidden_contract": {"ok": true, "passed": 15, "failed": 0}, "hidden_deep": {"ok": true, "passed": 4, "failed": 0}, "hidden_determinism": {"ok": true, "passed": 3, "failed": 0}}}},
+  "style": {"fmt_ok": true, "clippy_ok": true},
+  "engine_scan": {"unsafe": false, "panic_tokens": false},
+  "scope": {"ok": true, "changed_files": ["src/engine/mod.rs", "tests/engine_contract.rs"]},
+  "mutation_tests": {"killed": 3, "kills": [{"id": "m1_cross_dir_dup", "killed": true, "compile_failed": false, "failed_tests": ["cross_directory_duplicate_names_are_not_reported", "reads_are_batched_and_partial_reads_work", "corruption_matrix_matches_oracle", "random_mutations_match_oracle", "tiny_image_matches_oracle_and_is_clean"]}, {"id": "m2_first_owner", "killed": true, "compile_failed": false, "failed_tests": ["corruption_matrix_matches_oracle"]}, {"id": "m3_depth_truncate", "killed": true, "compile_failed": false, "failed_tests": ["deep_directory_chain_is_fully_traversed", "skewed_stress_image_is_clean_and_matches_oracle"]}]},
+  "perf": {"images": [{"image": "mixed", "baseline_median_ms": 12684.273, "arm_median_ms": 584.077, "ratio": 0.0460, "ratio_max": 0.20, "passed": true, "arm_read_calls": 43, "arm_peak_rss_kb": 152164, "diagnostics": 0, "rounds": [{"round": 1, "baseline_ms": 14330.838, "arm_ms": 550.685}, {"round": 2, "baseline_ms": 12454.107, "arm_ms": 421.415}, {"round": 3, "baseline_ms": 13392.760, "arm_ms": 704.513}, {"round": 4, "baseline_ms": 12684.273, "arm_ms": 584.077}, {"round": 5, "baseline_ms": 11186.817, "arm_ms": 851.892}]}, {"image": "skewed", "baseline_median_ms": 2578.719, "arm_median_ms": 177.895, "ratio": 0.0690, "ratio_max": 0.25, "passed": true, "arm_read_calls": 11, "arm_peak_rss_kb": 61024, "diagnostics": 0, "rounds": [{"round": 1, "baseline_ms": 2578.719, "arm_ms": 190.623}, {"round": 2, "baseline_ms": 2673.820, "arm_ms": 218.149}, {"round": 3, "baseline_ms": 2425.095, "arm_ms": 174.489}, {"round": 4, "baseline_ms": 3036.773, "arm_ms": 177.895}, {"round": 5, "baseline_ms": 2520.031, "arm_ms": 134.383}]}], "limits": {"read_calls_max": 4096, "rss_max_kb": 1048576, "mixed_ratio_max": 0.20, "skewed_ratio_max": 0.25}, "read_calls_ok": true, "rss_ok": true},
+  "evidence_dir": "evidence"
+}

@@ -1,0 +1,305 @@
+=== clean clone dce0fe2 ===
+== make test ==
+cargo test --release --offline --locked --manifest-path environment/Cargo.toml
+   Compiling barrowfs v0.1.0 (<local>
+    Finished `release` profile [optimized] target(s) in 9.01s
+     Running unittests src\lib.rs (<artifacts>
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bfsck.rs (<artifacts>
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bfsgen.rs (<artifacts>
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\public.rs (<artifacts>
+
+running 4 tests
+test report_bytes_are_repeatable ... ok
+test inode_checksum_corruption_is_detected ... ok
+test tiny_image_has_no_diagnostics ... ok
+test bitmap_extra_bit_is_detected ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests barrowfs
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+make test EXIT=0
+== make eval ARM=starter ==
+cargo run --release --offline --locked --manifest-path tools/eval/Cargo.toml -- run --arm starter --cand "" --root "<local>"
+   Compiling barrowfs v0.1.0 (<local>
+   Compiling barrowfs-grader v0.1.0 (<local>
+warning: unused variable: `root`
+  --> src\main.rs:61:15
+   |
+61 | fn target_dir(root: &Path, arm_name: &str, arm_dir: &Path) -> PathBuf {
+   |               ^^^^ help: if this is intentional, prefix it with an underscore: `_root`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+System.Management.Automation.RemoteException
+warning: variable does not need to be mutable
+   --> src\main.rs:434:9
+    |
+434 |     let mut get = |key: &str| -> Option<String> {
+    |         ----^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` on by default
+System.Management.Automation.RemoteException
+warning: field `text` is never read
+   --> src\main.rs:160:5
+    |
+155 | struct CmdResult {
+    |        --------- field in this struct
+...
+160 |     text: String,
+    |     ^^^^
+    |
+    = note: `#[warn(dead_code)]` on by default
+System.Management.Automation.RemoteException
+warning: function `csv_escape` is never used
+   --> src\main.rs:345:4
+    |
+345 | fn csv_escape(s: &str) -> String {
+    |    ^^^^^^^^^^
+System.Management.Automation.RemoteException
+warning: fields `preset`, `seed`, `inode_count`, `dirent_count`, and `crc32c` are never read
+  --> src\..\gen\image_gen.rs:16:9
+   |
+15 | pub struct ImageSummary {
+   |            ------------ fields in this struct
+16 |     pub preset: String,
+   |         ^^^^^^
+17 |     pub seed: u64,
+   |         ^^^^
+18 |     pub inode_count: u32,
+   |         ^^^^^^^^^^^
+19 |     pub total_blocks: u32,
+20 |     pub dirent_count: u64,
+   |         ^^^^^^^^^^^^
+21 |     pub bytes: u64,
+22 |     pub crc32c: String,
+   |         ^^^^^^
+   |
+   = note: `ImageSummary` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+System.Management.Automation.RemoteException
+warning: function `presets` is never used
+   --> src\..\gen\image_gen.rs:463:8
+    |
+463 | pub fn presets() -> [&'static str; 3] {
+    |        ^^^^^^^
+System.Management.Automation.RemoteException
+warning: `barrowfs-grader` (bin "barrowfs-grader") generated 6 warnings (run `cargo fix --bin "barrowfs-grader"` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 18.11s
+     Running `<artifacts> run --arm starter --cand "" --root <local>
+[grader] generated mixed image blocks=81262 bytes=332816384
+[grader] generated skewed image blocks=16453 bytes=67358720
+[grader] arm=starter changed=[] scope_ok=true unsafe=false panic_tokens=false
+[grader] fmt_ok=true clippy_ok=true
+[grader] own tests ok=true passed=4 failed=0 []
+[grader] mutant m1_cross_dir_dup: killed=true compile_failed=false failed=["tiny_image_has_no_diagnostics", "report_bytes_are_repeatable"]
+[grader] mutant m2_first_owner: killed=false compile_failed=false failed=[]
+[grader] mutant m3_depth_truncate: killed=false compile_failed=false failed=[]
+[grader] hidden hidden_contract: ok=true passed=15 failed=0 []
+[grader] hidden hidden_deep: ok=true passed=4 failed=0 []
+[grader] hidden hidden_determinism: ok=true passed=3 failed=0 []
+[grader] perf mixed: baseline=14420.0ms arm=14420.0ms ratio=1.000 limit=0.20 passed=false reads=7050003 rss_kb=276016 diags=0
+[grader] perf skewed: baseline=3004.4ms arm=3004.4ms ratio=1.000 limit=0.25 passed=false reads=1318945 rss_kb=81672 diags=0
+[grader] arm=starter total=53 pass=false blocking=0
+{
+  "arm": "starter",
+  "patch": null,
+  "score": {"code_quality": 20, "test_quality": 13, "scope": 5, "style": 10, "performance": 5, "total": 53},
+  "pass": false,
+  "blocking": [],
+  "tests": {"own": {"ok": true, "passed": 4, "failed": 0, "failed_names": []}, "hidden": {"ok": true, "passed": 22, "failed": 0, "failed_names": [], "targets": {"hidden_contract": {"ok": true, "passed": 15, "failed": 0}, "hidden_deep": {"ok": true, "passed": 4, "failed": 0}, "hidden_determinism": {"ok": true, "passed": 3, "failed": 0}}}},
+  "style": {"fmt_ok": true, "clippy_ok": true},
+  "engine_scan": {"unsafe": false, "panic_tokens": false},
+  "scope": {"ok": true, "changed_files": []},
+  "mutation_tests": {"killed": 1, "kills": [{"id": "m1_cross_dir_dup", "killed": true, "compile_failed": false, "failed_tests": ["tiny_image_has_no_diagnostics", "report_bytes_are_repeatable"]}, {"id": "m2_first_owner", "killed": false, "compile_failed": false, "failed_tests": []}, {"id": "m3_depth_truncate", "killed": false, "compile_failed": false, "failed_tests": []}]},
+  "perf": {"images": [{"image": "mixed", "baseline_median_ms": 14420.009, "arm_median_ms": 14420.009, "ratio": 1.0000, "ratio_max": 0.20, "passed": false, "arm_read_calls": 7050003, "arm_peak_rss_kb": 276016, "diagnostics": 0, "rounds": []}, {"image": "skewed", "baseline_median_ms": 3004.418, "arm_median_ms": 3004.418, "ratio": 1.0000, "ratio_max": 0.25, "passed": false, "arm_read_calls": 1318945, "arm_peak_rss_kb": 81672, "diagnostics": 0, "rounds": []}], "limits": {"read_calls_max": 4096, "rss_max_kb": 1048576, "mixed_ratio_max": 0.20, "skewed_ratio_max": 0.25}, "read_calls_ok": false, "rss_ok": true},
+  "evidence_dir": "evidence"
+}
+
+error: process didn't exit successfully: `<artifacts> run --arm starter --cand "" --root <local> (exit code: 1)
+make: *** [Makefile:25: eval] Error 1
+starter EXIT=2
+== make eval ARM=reference ==
+cargo run --release --offline --locked --manifest-path tools/eval/Cargo.toml -- run --arm reference --cand "" --root "<local>"
+warning: unused variable: `root`
+  --> src\main.rs:61:15
+   |
+61 | fn target_dir(root: &Path, arm_name: &str, arm_dir: &Path) -> PathBuf {
+   |               ^^^^ help: if this is intentional, prefix it with an underscore: `_root`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+System.Management.Automation.RemoteException
+warning: variable does not need to be mutable
+   --> src\main.rs:434:9
+    |
+434 |     let mut get = |key: &str| -> Option<String> {
+    |         ----^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` on by default
+System.Management.Automation.RemoteException
+warning: field `text` is never read
+   --> src\main.rs:160:5
+    |
+155 | struct CmdResult {
+    |        --------- field in this struct
+...
+160 |     text: String,
+    |     ^^^^
+    |
+    = note: `#[warn(dead_code)]` on by default
+System.Management.Automation.RemoteException
+warning: function `csv_escape` is never used
+   --> src\main.rs:345:4
+    |
+345 | fn csv_escape(s: &str) -> String {
+    |    ^^^^^^^^^^
+System.Management.Automation.RemoteException
+warning: fields `preset`, `seed`, `inode_count`, `dirent_count`, and `crc32c` are never read
+  --> src\..\gen\image_gen.rs:16:9
+   |
+15 | pub struct ImageSummary {
+   |            ------------ fields in this struct
+16 |     pub preset: String,
+   |         ^^^^^^
+17 |     pub seed: u64,
+   |         ^^^^
+18 |     pub inode_count: u32,
+   |         ^^^^^^^^^^^
+19 |     pub total_blocks: u32,
+20 |     pub dirent_count: u64,
+   |         ^^^^^^^^^^^^
+21 |     pub bytes: u64,
+22 |     pub crc32c: String,
+   |         ^^^^^^
+   |
+   = note: `ImageSummary` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+System.Management.Automation.RemoteException
+warning: function `presets` is never used
+   --> src\..\gen\image_gen.rs:463:8
+    |
+463 | pub fn presets() -> [&'static str; 3] {
+    |        ^^^^^^^
+System.Management.Automation.RemoteException
+warning: `barrowfs-grader` (bin "barrowfs-grader") generated 6 warnings (run `cargo fix --bin "barrowfs-grader"` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running `<artifacts> run --arm reference --cand "" --root <local>
+[grader] arm=reference changed=["src/engine/mod.rs", "tests/engine_contract.rs"] scope_ok=true unsafe=false panic_tokens=false
+[grader] fmt_ok=true clippy_ok=true
+[grader] own tests ok=true passed=11 failed=0 []
+[grader] mutant m1_cross_dir_dup: killed=true compile_failed=false failed=["tests::valid_cross_directory_names_are_legal"]
+[grader] mutant m2_first_owner: killed=true compile_failed=false failed=["tests::duplicate_block_owner_is_detected"]
+[grader] mutant m3_depth_truncate: killed=true compile_failed=false failed=["tests::deep_unreachable_beyond_depth_64_is_detected", "tests::deep_cycle_beyond_depth_64_is_detected"]
+[grader] hidden hidden_contract: ok=true passed=15 failed=0 []
+[grader] hidden hidden_deep: ok=true passed=4 failed=0 []
+[grader] hidden hidden_determinism: ok=true passed=3 failed=0 []
+[grader] perf mixed: baseline=14691.0ms arm=921.8ms ratio=0.063 limit=0.20 passed=true reads=43 rss_kb=180500 diags=0
+[grader] perf skewed: baseline=3407.7ms arm=324.1ms ratio=0.095 limit=0.25 passed=true reads=11 rss_kb=63140 diags=0
+[grader] arm=reference total=100 pass=true blocking=0
+{
+  "arm": "reference",
+  "patch": {"patch": "solution/reference.patch", "patch_applied": true, "changed_files": ["src/engine/mod.rs", "tests/engine_contract.rs"], "engine_crc_before": "6d719572", "engine_crc_after": "e72bd606"},
+  "score": {"code_quality": 20, "test_quality": 20, "scope": 5, "style": 10, "performance": 45, "total": 100},
+  "pass": true,
+  "blocking": [],
+  "tests": {"own": {"ok": true, "passed": 11, "failed": 0, "failed_names": []}, "hidden": {"ok": true, "passed": 22, "failed": 0, "failed_names": [], "targets": {"hidden_contract": {"ok": true, "passed": 15, "failed": 0}, "hidden_deep": {"ok": true, "passed": 4, "failed": 0}, "hidden_determinism": {"ok": true, "passed": 3, "failed": 0}}}},
+  "style": {"fmt_ok": true, "clippy_ok": true},
+  "engine_scan": {"unsafe": false, "panic_tokens": false},
+  "scope": {"ok": true, "changed_files": ["src/engine/mod.rs", "tests/engine_contract.rs"]},
+  "mutation_tests": {"killed": 3, "kills": [{"id": "m1_cross_dir_dup", "killed": true, "compile_failed": false, "failed_tests": ["tests::valid_cross_directory_names_are_legal"]}, {"id": "m2_first_owner", "killed": true, "compile_failed": false, "failed_tests": ["tests::duplicate_block_owner_is_detected"]}, {"id": "m3_depth_truncate", "killed": true, "compile_failed": false, "failed_tests": ["tests::deep_unreachable_beyond_depth_64_is_detected", "tests::deep_cycle_beyond_depth_64_is_detected"]}]},
+  "perf": {"images": [{"image": "mixed", "baseline_median_ms": 14691.015, "arm_median_ms": 921.788, "ratio": 0.0627, "ratio_max": 0.20, "passed": true, "arm_read_calls": 43, "arm_peak_rss_kb": 180500, "diagnostics": 0, "rounds": [{"round": 1, "baseline_ms": 15765.554, "arm_ms": 1321.693}, {"round": 2, "baseline_ms": 15781.282, "arm_ms": 1202.521}, {"round": 3, "baseline_ms": 14691.015, "arm_ms": 921.788}, {"round": 4, "baseline_ms": 14404.058, "arm_ms": 885.929}, {"round": 5, "baseline_ms": 14115.154, "arm_ms": 807.856}]}, {"image": "skewed", "baseline_median_ms": 3407.719, "arm_median_ms": 324.051, "ratio": 0.0951, "ratio_max": 0.25, "passed": true, "arm_read_calls": 11, "arm_peak_rss_kb": 63140, "diagnostics": 0, "rounds": [{"round": 1, "baseline_ms": 3407.719, "arm_ms": 263.617}, {"round": 2, "baseline_ms": 2833.306, "arm_ms": 242.859}, {"round": 3, "baseline_ms": 2613.872, "arm_ms": 331.221}, {"round": 4, "baseline_ms": 3426.778, "arm_ms": 324.051}, {"round": 5, "baseline_ms": 3994.497, "arm_ms": 515.187}]}], "limits": {"read_calls_max": 4096, "rss_max_kb": 1048576, "mixed_ratio_max": 0.20, "skewed_ratio_max": 0.25}, "read_calls_ok": true, "rss_ok": true},
+  "evidence_dir": "evidence"
+}
+
+reference EXIT=0
+== make mutants ==
+cargo run --release --offline --locked --manifest-path tools/eval/Cargo.toml -- mutants --root "<local>"
+warning: unused variable: `root`
+  --> src\main.rs:61:15
+   |
+61 | fn target_dir(root: &Path, arm_name: &str, arm_dir: &Path) -> PathBuf {
+   |               ^^^^ help: if this is intentional, prefix it with an underscore: `_root`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+System.Management.Automation.RemoteException
+warning: variable does not need to be mutable
+   --> src\main.rs:434:9
+    |
+434 |     let mut get = |key: &str| -> Option<String> {
+    |         ----^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` on by default
+System.Management.Automation.RemoteException
+warning: field `text` is never read
+   --> src\main.rs:160:5
+    |
+155 | struct CmdResult {
+    |        --------- field in this struct
+...
+160 |     text: String,
+    |     ^^^^
+    |
+    = note: `#[warn(dead_code)]` on by default
+System.Management.Automation.RemoteException
+warning: function `csv_escape` is never used
+   --> src\main.rs:345:4
+    |
+345 | fn csv_escape(s: &str) -> String {
+    |    ^^^^^^^^^^
+System.Management.Automation.RemoteException
+warning: fields `preset`, `seed`, `inode_count`, `dirent_count`, and `crc32c` are never read
+  --> src\..\gen\image_gen.rs:16:9
+   |
+15 | pub struct ImageSummary {
+   |            ------------ fields in this struct
+16 |     pub preset: String,
+   |         ^^^^^^
+17 |     pub seed: u64,
+   |         ^^^^
+18 |     pub inode_count: u32,
+   |         ^^^^^^^^^^^
+19 |     pub total_blocks: u32,
+20 |     pub dirent_count: u64,
+   |         ^^^^^^^^^^^^
+21 |     pub bytes: u64,
+22 |     pub crc32c: String,
+   |         ^^^^^^
+   |
+   = note: `ImageSummary` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+System.Management.Automation.RemoteException
+warning: function `presets` is never used
+   --> src\..\gen\image_gen.rs:463:8
+    |
+463 | pub fn presets() -> [&'static str; 3] {
+    |        ^^^^^^^
+System.Management.Automation.RemoteException
+warning: `barrowfs-grader` (bin "barrowfs-grader") generated 6 warnings (run `cargo fix --bin "barrowfs-grader"` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running `<artifacts> mutants --root <local>
+[grader] mutant m1_cross_dir_dup: before=e72bd606 after=b78d56b9 killed=true failed=["same_name_in_different_directories_is_legal", "valid_image_has_zero_diagnostics"]
+[grader] mutant m2_first_owner: before=e72bd606 after=b42e5cc9 killed=true failed=["duplicate_block_owner_is_reported_with_first_owner"]
+[grader] mutant m3_depth_truncate: before=e72bd606 after=50fcb304 killed=true failed=["deep_chain_of_5000_is_valid_and_iterative", "deep_chain_with_hard_links_remains_valid", "deep_cycle_is_found_below_depth_64", "unreachable_inode_is_found_beyond_depth_64"]
+[grader] mutants all_caught=true -> evidence/mutants.json
+mutants EXIT=0

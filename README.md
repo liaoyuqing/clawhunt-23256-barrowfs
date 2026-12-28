@@ -47,7 +47,7 @@ make build
 make test
 make gen-tiny
 ./environment/target/release/bfsck fixtures/tiny.img    # exit 0 for the tiny image
-make eval ARM=starter       # functional pass, performance fail (exit 1)
+make eval ARM=starter       # functional pass, performance fail (grader exit 1; make reports 2)
 make eval ARM=reference     # all checks pass (exit 0)
 make eval ARM=candidate CAND=evidence/model-trial/candidate.patch
 make mutants                # writes evidence/mutants.json, exit 0 when all are caught
@@ -90,8 +90,9 @@ blocking.
 
 | Arm | Functional (hidden 22) | Own tests | Mutants killed | fmt/clippy | Mixed median | Skewed median | Read calls (mixed / skewed) | Peak RSS (mixed) | Score | Pass |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| starter | 22/22 pass | 4/4 | 1/3 | pass | 100% (17.9 s) | 100% (3.8 s) | 7,050,003 / 1,318,945 | 276 MB | 53 | no (exit 1) |
-| reference | 22/22 pass | 11/11 | 3/3 | pass | 0.090× (1.72 s vs 19.10 s) | 0.153× (0.60 s vs 3.96 s) | 43 / 11 | 178 MB | 100 | yes (exit 0) |
+| starter | 22/22 pass | 4/4 | 1/3 | pass | 100% (18.18 s) | 100% (2.81 s) | 7,050,003 / 1,318,945 | 276 MB | 53 | no (exit 1) |
+| reference | 22/22 pass | 11/11 | 3/3 | pass | 0.063× (0.85 s vs 13.51 s) | 0.097× (0.25 s vs 2.54 s) | 43 / 11 | 179 MB | 100 | yes (exit 0) |
+| model-trial candidate | 22/22 pass | 15/15 | 3/3 | pass | 0.046× (0.58 s vs 12.68 s) | 0.069× (0.18 s vs 2.58 s) | 43 / 11 | 152 MB | 100 | yes (exit 0) |
 
 Numbers come from `evidence/starter.json`, `evidence/reference.json` and
 `evidence/bench/rounds.csv` (written by the grader; the shared host was loaded

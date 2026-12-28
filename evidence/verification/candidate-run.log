@@ -1,0 +1,17 @@
+barrowfs-grader.exe : [grader] arm=candidate changed=["src/engine/mod.rs", "tests/engine_contract.rs"] scope_ok=true un
+safe=false panic_tokens=false
+ 
+[grader] fmt_ok=true clippy_ok=true
+[grader] own tests ok=true passed=15 failed=0 []
+[grader] mutant m1_cross_dir_dup: killed=true compile_failed=false failed=["cross_directory_duplicate_names_are_not_rep
+orted", "reads_are_batched_and_partial_reads_work", "corruption_matrix_matches_oracle", "random_mutations_match_oracle"
+, "tiny_image_matches_oracle_and_is_clean"]
+[grader] mutant m2_first_owner: killed=true compile_failed=false failed=["corruption_matrix_matches_oracle"]
+[grader] mutant m3_depth_truncate: killed=true compile_failed=false failed=["deep_directory_chain_is_fully_traversed", 
+"skewed_stress_image_is_clean_and_matches_oracle"]
+[grader] hidden hidden_contract: ok=true passed=15 failed=0 []
+[grader] hidden hidden_deep: ok=true passed=4 failed=0 []
+[grader] hidden hidden_determinism: ok=true passed=3 failed=0 []
+[grader] perf mixed: baseline=12684.3ms arm=584.1ms ratio=0.046 limit=0.20 passed=true reads=43 rss_kb=152164 diags=0
+[grader] perf skewed: baseline=2578.7ms arm=177.9ms ratio=0.069 limit=0.25 passed=true reads=11 rss_kb=61024 diags=0
+[grader] arm=candidate total=100 pass=true blocking=0

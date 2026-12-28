@@ -1,0 +1,2221 @@
+diff --git a/src/engine/mod.rs b/src/engine/mod.rs
+index 33715ae..bb271e9 100644
+--- a/src/engine/mod.rs
++++ b/src/engine/mod.rs
+@@ -1,15 +1,37 @@
+-//! Starter engine: correct but deliberately conservative.
++//! Optimized BarrowFS fsck engine.
+ //!
+-//! It reads one inode and one directory-entry block at a time through the
+-//! positional reader, allocates a fresh buffer for every name, uses a generic
+-//! HashMap for name deduplication and a BTreeMap for block ownership, and does
+-//! all decoding and CRC32C checks serially. The observable behaviour (diagnostic
+-//! set and canonical report bytes) is the specification; see instruction.md.
++//! The observable behaviour (diagnostics and canonical report bytes) is
++//! identical to the conservative starter, but the work is arranged for speed:
++//!
++//! * the bitmap, inode table and directory-entry blocks are read in large
++//!   positional batches instead of one small read per object;
++//! * inode decoding/CRC validation and directory-block parsing/CRC validation
++//!   run on a few scoped worker threads, using slicing-by-16 CRC32C;
++//! * accepted extents live in one compact arena and block ownership is tracked
++//!   in a dense table indexed by block number;
++//! * directory names live in one byte arena and per-directory entry vectors are
++//!   filled in ascending block order (the order the starter produces by
++//!   stable-sorting its entries by block);
++//! * reachability is an iterative breadth-first traversal with the same queue
++//!   order as the starter, so deep directory chains cannot overflow the stack.
+ 
+ use crate::format::*;
+ use crate::{FsError, ImageReader};
+-use std::collections::{BTreeMap, HashMap, VecDeque};
++use std::collections::{HashMap, VecDeque};
++use std::hash::{BuildHasherDefault, Hash, Hasher};
+ use std::io;
++use std::thread;
++
++/// Worker threads used for CRC/decoding chunks.
++const TARGET_THREADS: usize = 4;
++/// Bytes fetched per positional read batch.
++const READ_CHUNK_BYTES: usize = 8 * 1024 * 1024;
++/// Blocks covered by one read batch.
++const READ_CHUNK_BLOCKS: usize = READ_CHUNK_BYTES / BLOCK_SIZE;
++/// Below this many inodes a chunk is decoded inline.
++const PARALLEL_INODE_THRESHOLD: usize = 512;
++/// Below this many directory tasks a chunk is parsed inline.
++const PARALLEL_TASK_THRESHOLD: usize = 64;
+ 
+ fn read_exact_at(reader: &mut dyn ImageReader, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+     let mut done = 0;
+@@ -26,225 +48,692 @@ fn read_exact_at(reader: &mut dyn ImageReader, offset: u64, buf: &mut [u8]) -> R
+     Ok(())
+ }
+ 
+-fn inode_block(sb: &Superblock, inode: u32) -> u32 {
+-    (sb.inode_table_start + (inode as u64) / INODES_PER_BLOCK as u64) as u32
++/// Sixteen CRC32C tables (the format crate exposes eight; derive the rest).
++fn crc32c_tables16() -> &'static [[u32; 256]; 16] {
++    static TABLE: std::sync::OnceLock<[[u32; 256]; 16]> = std::sync::OnceLock::new();
++    TABLE.get_or_init(|| {
++        let base = crc32c_table();
++        let mut table = [[0u32; 256]; 16];
++        for (slot, source) in table.iter_mut().zip(base.iter()) {
++            *slot = *source;
++        }
++        for k in 8..16 {
++            for i in 0..256 {
++                let prev = table[k - 1][i];
++                table[k][i] = (prev >> 8) ^ table[0][(prev & 0xFF) as usize];
++            }
++        }
++        table
++    })
++}
++
++/// Slicing-by-16 CRC32C update over a raw (pre/post-conditioned) state.
++fn crc32c_update16(mut state: u32, data: &[u8]) -> u32 {
++    let t = crc32c_tables16();
++    let mut chunks = data.chunks_exact(16);
++    for c in &mut chunks {
++        let lo = le_u32(c, 0) ^ state;
++        let w1 = le_u32(c, 4);
++        let w2 = le_u32(c, 8);
++        let w3 = le_u32(c, 12);
++        state = t[15][(lo & 0xFF) as usize]
++            ^ t[14][((lo >> 8) & 0xFF) as usize]
++            ^ t[13][((lo >> 16) & 0xFF) as usize]
++            ^ t[12][((lo >> 24) & 0xFF) as usize]
++            ^ t[11][(w1 & 0xFF) as usize]
++            ^ t[10][((w1 >> 8) & 0xFF) as usize]
++            ^ t[9][((w1 >> 16) & 0xFF) as usize]
++            ^ t[8][((w1 >> 24) & 0xFF) as usize]
++            ^ t[7][(w2 & 0xFF) as usize]
++            ^ t[6][((w2 >> 8) & 0xFF) as usize]
++            ^ t[5][((w2 >> 16) & 0xFF) as usize]
++            ^ t[4][((w2 >> 24) & 0xFF) as usize]
++            ^ t[3][(w3 & 0xFF) as usize]
++            ^ t[2][((w3 >> 8) & 0xFF) as usize]
++            ^ t[1][((w3 >> 16) & 0xFF) as usize]
++            ^ t[0][((w3 >> 24) & 0xFF) as usize];
++    }
++    crc32c_update(state, chunks.remainder())
++}
++
++#[inline]
++fn le_u16(buf: &[u8], off: usize) -> u16 {
++    u16::from_le_bytes([buf[off], buf[off + 1]])
++}
++
++#[inline]
++fn le_u32(buf: &[u8], off: usize) -> u32 {
++    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
++}
++
++#[inline]
++fn le_u64(buf: &[u8], off: usize) -> u64 {
++    u64::from_le_bytes([
++        buf[off],
++        buf[off + 1],
++        buf[off + 2],
++        buf[off + 3],
++        buf[off + 4],
++        buf[off + 5],
++        buf[off + 6],
++        buf[off + 7],
++    ])
++}
++
++#[inline]
++fn inode_block_of(inode_table_start: u64, inode: u32) -> u32 {
++    (inode_table_start + inode as u64 / INODES_PER_BLOCK as u64) as u32
++}
++
++#[inline]
++fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
++    a_start < b_start + b_len && b_start < a_start + a_len
+ }
+ 
+ fn hex_name(name: &[u8]) -> String {
++    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+     let mut out = String::with_capacity(name.len() * 2);
+-    for b in name {
+-        out.push_str(&format!("{b:02x}"));
++    for &byte in name {
++        out.push(DIGITS[(byte >> 4) as usize] as char);
++        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+     }
+     out
+ }
+ 
+ fn name_problem(name: &[u8]) -> Option<&'static str> {
+     if name.is_empty() {
+-        Some("empty")
+-    } else if name.len() > MAX_NAME {
+-        Some("too_long")
+-    } else if name.contains(&0) {
+-        Some("nul")
+-    } else if name.contains(&b'/') {
++        return Some("empty");
++    }
++    if name.len() > MAX_NAME {
++        return Some("too_long");
++    }
++    let mut has_slash = false;
++    for &byte in name {
++        if byte == 0 {
++            return Some("nul");
++        }
++        if byte == b'/' {
++            has_slash = true;
++        }
++    }
++    if has_slash {
+         Some("slash")
+     } else {
+         None
+     }
+ }
+ 
+-fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+-    a_start < b_start + b_len && b_start < a_start + a_len
++/// Fast, deterministic hasher for the per-directory duplicate-name sets.
++#[derive(Default)]
++struct FxHasher {
++    hash: u64,
+ }
+ 
+-/// Run the fsck over the image exposed by `reader`.
+-pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
+-    let mut sb_block = [0u8; BLOCK_SIZE];
+-    read_exact_at(reader, 0, &mut sb_block)?;
+-    let sb = parse_superblock(&sb_block)?;
+-    let total_blocks = sb.total_blocks as u32;
+-    let inode_count = sb.inode_count as u32;
+-    let data_start = sb.data_start();
+-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
++impl Hasher for FxHasher {
++    fn finish(&self) -> u64 {
++        let mut hash = self.hash;
++        hash ^= hash >> 33;
++        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
++        hash ^= hash >> 33;
++        hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
++        hash ^ (hash >> 33)
++    }
+ 
+-    // Bitmap: one positional read per bitmap block.
+-    let mut bitmap = vec![0u8; sb.bitmap_blocks as usize * BLOCK_SIZE];
+-    for b in 0..sb.bitmap_blocks {
+-        let off = (sb.bitmap_start + b) * BLOCK_SIZE as u64;
+-        let dst = &mut bitmap[b as usize * BLOCK_SIZE..(b as usize + 1) * BLOCK_SIZE];
+-        read_exact_at(reader, off, dst)?;
++    fn write(&mut self, bytes: &[u8]) {
++        let mut hash = self.hash;
++        let mut chunks = bytes.chunks_exact(8);
++        for chunk in &mut chunks {
++            let word = u64::from_le_bytes([
++                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
++            ]);
++            hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
++        }
++        let rest = chunks.remainder();
++        if !rest.is_empty() {
++            let mut word = 0u64;
++            for (shift, &byte) in rest.iter().enumerate() {
++                word |= (byte as u64) << (shift * 8);
++            }
++            hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
++        }
++        self.hash = hash;
+     }
++}
+ 
+-    // Inodes: one positional read per inode.
+-    let mut itypes = vec![0u16; inode_count as usize];
+-    let mut nlinks = vec![0u32; inode_count as usize];
+-    let mut extents: Vec<Vec<Extent>> = vec![Vec::new(); inode_count as usize];
+-    let mut owners: BTreeMap<u32, u32> = BTreeMap::new();
+-    let mut i = 1u32;
+-    while i < inode_count {
+-        let mut raw = [0u8; INODE_SIZE];
+-        let off = sb.inode_table_offset() + i as u64 * INODE_SIZE as u64;
+-        read_exact_at(reader, off, &mut raw)?;
+-        let inode = decode_inode(&raw);
+-        itypes[i as usize] = inode.itype;
+-        nlinks[i as usize] = inode.nlink;
+-        if inode.itype == TYPE_FREE {
+-            i += 1;
++/// Borrowed name key that hashes its bytes in one call.
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct NameKey<'a>(&'a [u8]);
++
++impl Hash for NameKey<'_> {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        state.write(self.0);
++    }
++}
++
++type NameSet<'a> = HashMap<NameKey<'a>, (), BuildHasherDefault<FxHasher>>;
++
++/// Result of decoding one contiguous slice of inode-table bytes.
++struct InodeSliceOut {
++    itypes: Vec<u16>,
++    nlinks: Vec<u32>,
++    ext_rel: Vec<u32>,
++    ext_len: Vec<u8>,
++    extents: Vec<(u32, u32)>,
++    diagnostics: Vec<Diagnostic>,
++}
++
++fn process_inode_slice(
++    raw: &[u8],
++    first_inode: u32,
++    total_blocks: u64,
++    data_start: u64,
++    inode_table_start: u64,
++) -> InodeSliceOut {
++    let count = raw.len() / INODE_SIZE;
++    let mut out = InodeSliceOut {
++        itypes: Vec::with_capacity(count),
++        nlinks: Vec::with_capacity(count),
++        ext_rel: Vec::with_capacity(count),
++        ext_len: Vec::with_capacity(count),
++        extents: Vec::new(),
++        diagnostics: Vec::new(),
++    };
++    for (index, rec) in raw[..count * INODE_SIZE]
++        .chunks_exact(INODE_SIZE)
++        .enumerate()
++    {
++        let inode = first_inode + index as u32;
++        let itype = le_u16(rec, 0);
++        let ext_count = le_u16(rec, 2);
++        let nlink = le_u32(rec, 4);
++        out.itypes.push(itype);
++        out.nlinks.push(nlink);
++        if itype == TYPE_FREE {
++            out.ext_rel.push(0);
++            out.ext_len.push(0);
+             continue;
+         }
+-        if !inode.crc_ok {
+-            diagnostics.push(Diagnostic::new(
++        let stored_crc = le_u32(rec, 16);
++        let mut state = crc32c_update16(0xFFFF_FFFF, &rec[0..16]);
++        state = crc32c_update16(state, &rec[20..INODE_SIZE]);
++        if (state ^ 0xFFFF_FFFF) != stored_crc {
++            let block = inode_block_of(inode_table_start, inode);
++            out.diagnostics.push(Diagnostic::new(
+                 ErrorCode::InodeChecksum,
+-                i,
+-                inode_block(&sb, i),
++                inode,
++                block,
+                 "crc",
+             ));
+         }
+-        if inode.itype != TYPE_FILE && inode.itype != TYPE_DIR {
+-            diagnostics.push(Diagnostic::new(
++        if itype != TYPE_FILE && itype != TYPE_DIR {
++            let block = inode_block_of(inode_table_start, inode);
++            out.diagnostics.push(Diagnostic::new(
+                 ErrorCode::InodeType,
+-                i,
+-                inode_block(&sb, i),
+-                format!("type={}", inode.itype),
++                inode,
++                block,
++                format!("type={itype}"),
+             ));
+         }
+-        if inode.ext_count as usize > MAX_EXTENTS {
+-            diagnostics.push(Diagnostic::new(
++        if ext_count as usize > MAX_EXTENTS {
++            out.diagnostics.push(Diagnostic::new(
+                 ErrorCode::ExtentRange,
+-                i,
++                inode,
+                 0,
+-                format!("extents={}", inode.ext_count),
++                format!("extents={ext_count}"),
+             ));
+         }
+-        let mut accepted: Vec<Extent> = Vec::new();
+-        for e in 0..(inode.ext_count as usize).min(MAX_EXTENTS) {
+-            let ext = inode.extents[e];
+-            let valid_range = ext.count > 0
+-                && ext.start >= data_start
+-                && ext
+-                    .start
+-                    .checked_add(ext.count as u64)
+-                    .is_some_and(|end| end <= sb.total_blocks);
+-            if !valid_range {
+-                diagnostics.push(Diagnostic::new(
++        let rel = out.extents.len() as u32;
++        let mut accepted: [(u64, u64); MAX_EXTENTS] = [(0, 0); MAX_EXTENTS];
++        let mut accepted_len = 0usize;
++        let slots = (ext_count as usize).min(MAX_EXTENTS);
++        for slot in 0..slots {
++            let base = 24 + slot * 16;
++            let start = le_u64(rec, base);
++            let extent_count = le_u32(rec, base + 8);
++            let valid = extent_count > 0
++                && start >= data_start
++                && start
++                    .checked_add(extent_count as u64)
++                    .is_some_and(|end| end <= total_blocks);
++            if !valid {
++                out.diagnostics.push(Diagnostic::new(
+                     ErrorCode::ExtentRange,
+-                    i,
++                    inode,
+                     0,
+-                    format!("start={},count={}", ext.start, ext.count),
++                    format!("start={start},count={extent_count}"),
+                 ));
+                 continue;
+             }
+             let mut overlap = false;
+-            for prev in &accepted {
+-                if ranges_overlap(prev.start, prev.count as u64, ext.start, ext.count as u64) {
++            for prev in &accepted[..accepted_len] {
++                if ranges_overlap(prev.0, prev.1, start, extent_count as u64) {
+                     overlap = true;
++                    break;
+                 }
+             }
+             if overlap {
+-                diagnostics.push(Diagnostic::new(
++                out.diagnostics.push(Diagnostic::new(
+                     ErrorCode::ExtentOverlap,
+-                    i,
++                    inode,
+                     0,
+-                    format!("start={},count={}", ext.start, ext.count),
++                    format!("start={start},count={extent_count}"),
+                 ));
+             }
+-            accepted.push(ext);
+-            for b in ext.start..ext.start + ext.count as u64 {
+-                let b = b as u32;
+-                match owners.get(&b) {
+-                    None => {
+-                        owners.insert(b, i);
+-                    }
+-                    Some(&first) if first != i => {
+-                        diagnostics.push(Diagnostic::new(
+-                            ErrorCode::BlockDupOwner,
+-                            i,
+-                            b,
+-                            format!("first={first}"),
+-                        ));
+-                    }
+-                    Some(_) => {}
++            accepted[accepted_len] = (start, extent_count as u64);
++            accepted_len += 1;
++            out.extents.push((start as u32, extent_count));
++        }
++        out.ext_rel.push(rel);
++        out.ext_len.push(accepted_len as u8);
++    }
++    out
++}
++
++fn process_inode_chunk(
++    raw: &[u8],
++    first_inode: u32,
++    total_blocks: u64,
++    data_start: u64,
++    inode_table_start: u64,
++) -> Result<Vec<InodeSliceOut>, FsError> {
++    let slots = raw.len() / INODE_SIZE;
++    let parts = TARGET_THREADS.min(slots);
++    if parts <= 1 || slots < PARALLEL_INODE_THRESHOLD {
++        return Ok(vec![process_inode_slice(
++            raw,
++            first_inode,
++            total_blocks,
++            data_start,
++            inode_table_start,
++        )]);
++    }
++    thread::scope(|scope| -> Result<Vec<InodeSliceOut>, FsError> {
++        let mut handles = Vec::with_capacity(parts);
++        for part in 0..parts {
++            let start = slots * part / parts;
++            let end = slots * (part + 1) / parts;
++            let bytes = &raw[start * INODE_SIZE..end * INODE_SIZE];
++            let first = first_inode + start as u32;
++            handles.push(scope.spawn(move || {
++                process_inode_slice(bytes, first, total_blocks, data_start, inode_table_start)
++            }));
++        }
++        let mut outs = Vec::with_capacity(parts);
++        for handle in handles {
++            match handle.join() {
++                Ok(out) => outs.push(out),
++                Err(_) => {
++                    return Err(FsError::Io(io::Error::other("inode worker panicked")));
+                 }
+             }
+         }
+-        extents[i as usize] = accepted;
+-        i += 1;
++        Ok(outs)
++    })
++}
++
++#[derive(Clone, Copy)]
++struct Task {
++    block: u32,
++    dir: u32,
++}
++
++#[derive(Clone, Copy)]
++struct Entry {
++    child: u32,
++    block: u32,
++    off: u32,
++    len: u16,
++}
++
++struct PendingEntry {
++    dir: u32,
++    child: u32,
++    block: u32,
++    off: u32,
++    len: u16,
++}
++
++struct ParseOut {
++    entries: Vec<PendingEntry>,
++    arena: Vec<u8>,
++    diagnostics: Vec<Diagnostic>,
++    count: u64,
++}
++
++fn validate_dirent_block(block: &[u8], expected_owner: u32) -> Option<&'static str> {
++    if block.len() < BLOCK_SIZE {
++        return Some("layout");
+     }
++    if le_u32(block, 0) != DIRENT_MAGIC {
++        return Some("magic");
++    }
++    if le_u32(block, 4) != expected_owner {
++        return Some("owner");
++    }
++    let stored_crc = le_u32(block, 12);
++    let mut state = crc32c_update16(0xFFFF_FFFF, &block[0..12]);
++    state = crc32c_update16(state, &block[16..BLOCK_SIZE]);
++    if (state ^ 0xFFFF_FFFF) != stored_crc {
++        return Some("crc");
++    }
++    None
++}
+ 
+-    // Directory entries: one positional read per directory block, one owned
+-    // name buffer per entry.
+-    let mut dir_entries: Vec<Vec<(Vec<u8>, u32, u32)>> = vec![Vec::new(); inode_count as usize];
+-    let mut dirent_count: u64 = 0;
+-    let mut referenced = vec![0u32; inode_count as usize];
+-    let mut block_buf = [0u8; BLOCK_SIZE];
+-    for dir in 1..inode_count {
+-        if itypes[dir as usize] != TYPE_DIR {
++fn parse_task_slice(tasks: &[Task], buf: &[u8], base_block: u32) -> ParseOut {
++    let mut out = ParseOut {
++        entries: Vec::new(),
++        arena: Vec::new(),
++        diagnostics: Vec::new(),
++        count: 0,
++    };
++    for task in tasks {
++        let index = (task.block - base_block) as usize;
++        let block = &buf[index * BLOCK_SIZE..index * BLOCK_SIZE + BLOCK_SIZE];
++        if let Some(reason) = validate_dirent_block(block, task.dir) {
++            out.diagnostics.push(Diagnostic::new(
++                ErrorCode::BlockBad,
++                task.dir,
++                task.block,
++                reason,
++            ));
+             continue;
+         }
+-        for ext in &extents[dir as usize] {
+-            for b in ext.start..ext.start + ext.count as u64 {
+-                read_exact_at(reader, b * BLOCK_SIZE as u64, &mut block_buf)?;
+-                match parse_dirent_block(&block_buf, dir) {
+-                    Err(reason) => diagnostics.push(Diagnostic::new(
+-                        ErrorCode::BlockBad,
+-                        dir,
+-                        b as u32,
+-                        reason,
+-                    )),
+-                    Ok(entries) => {
+-                        for entry in entries {
+-                            // Conservative reader: fetch the record header and then
+-                            // the name with a small positional read per entry, owning
+-                            // a fresh buffer for every name.
+-                            let name_at =
+-                                entry.name.as_ptr() as usize - block_buf.as_ptr() as usize;
+-                            let rec_off = name_at - 8;
+-                            let block_at = b * BLOCK_SIZE as u64;
+-                            let mut rec_hdr = [0u8; 8];
+-                            read_exact_at(reader, block_at + rec_off as u64, &mut rec_hdr)?;
+-                            let mut name = vec![0u8; entry.name.len()];
+-                            read_exact_at(reader, block_at + (rec_off + 8) as u64, &mut name)?;
+-                            if entry.child != 0 && (entry.child as usize) < inode_count as usize {
+-                                referenced[entry.child as usize] += 1;
+-                            }
+-                            dir_entries[dir as usize].push((name, entry.child, b as u32));
+-                            dirent_count += 1;
+-                        }
+-                    }
++        let entries_before = out.entries.len();
++        let arena_before = out.arena.len();
++        let count_before = out.count;
++        let mut off = DIRENT_HEADER;
++        let mut layout_ok = true;
++        while off < BLOCK_SIZE {
++            if off + 8 > BLOCK_SIZE {
++                layout_ok = false;
++                break;
++            }
++            let child = le_u32(block, off);
++            let name_len = le_u16(block, off + 4) as usize;
++            let reclen = le_u16(block, off + 6) as usize;
++            if reclen == 0 {
++                break;
++            }
++            if reclen < 8 || reclen % 4 != 0 || off + reclen > BLOCK_SIZE || 8 + name_len > reclen {
++                layout_ok = false;
++                break;
++            }
++            if child != 0 {
++                let name = &block[off + 8..off + 8 + name_len];
++                let name_off = out.arena.len() as u32;
++                out.arena.extend_from_slice(name);
++                out.entries.push(PendingEntry {
++                    dir: task.dir,
++                    child,
++                    block: task.block,
++                    off: name_off,
++                    len: name_len as u16,
++                });
++                out.count += 1;
++            }
++            off += reclen;
++        }
++        if !layout_ok {
++            out.entries.truncate(entries_before);
++            out.arena.truncate(arena_before);
++            out.count = count_before;
++            out.diagnostics.push(Diagnostic::new(
++                ErrorCode::BlockBad,
++                task.dir,
++                task.block,
++                "layout",
++            ));
++        }
++    }
++    out
++}
++
++fn process_dir_chunk(
++    tasks: &[Task],
++    buf: &[u8],
++    base_block: u32,
++) -> Result<Vec<ParseOut>, FsError> {
++    let total = tasks.len();
++    let parts = TARGET_THREADS.min(total);
++    if parts <= 1 || total < PARALLEL_TASK_THRESHOLD {
++        return Ok(vec![parse_task_slice(tasks, buf, base_block)]);
++    }
++    thread::scope(|scope| -> Result<Vec<ParseOut>, FsError> {
++        let mut handles = Vec::with_capacity(parts);
++        for part in 0..parts {
++            let start = total * part / parts;
++            let end = total * (part + 1) / parts;
++            let sub = &tasks[start..end];
++            handles.push(scope.spawn(move || parse_task_slice(sub, buf, base_block)));
++        }
++        let mut outs = Vec::with_capacity(parts);
++        for handle in handles {
++            match handle.join() {
++                Ok(out) => outs.push(out),
++                Err(_) => {
++                    return Err(FsError::Io(io::Error::other("dirent worker panicked")));
+                 }
+             }
+         }
++        Ok(outs)
++    })
++}
++
++/// Run the fsck over the image exposed by `reader`.
++pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
++    let mut sb_block = [0u8; BLOCK_SIZE];
++    read_exact_at(reader, 0, &mut sb_block)?;
++    let sb = parse_superblock(&sb_block)?;
++    let total_blocks = sb.total_blocks as u32;
++    let inode_count = sb.inode_count as u32;
++    let data_start = sb.data_start();
++    let mut diagnostics: Vec<Diagnostic> = Vec::new();
++
++    // Bitmap: one bounded batch sequence over the contiguous bitmap region.
++    let bitmap_bytes = sb.bitmap_blocks as usize * BLOCK_SIZE;
++    let mut bitmap = vec![0u8; bitmap_bytes];
++    let bitmap_offset = sb.bitmap_start * BLOCK_SIZE as u64;
++    let mut done = 0usize;
++    while done < bitmap_bytes {
++        let take = (bitmap_bytes - done).min(READ_CHUNK_BYTES);
++        read_exact_at(
++            reader,
++            bitmap_offset + done as u64,
++            &mut bitmap[done..done + take],
++        )?;
++        done += take;
+     }
+ 
+-    for entries in dir_entries.iter_mut() {
+-        entries.sort_by_key(|(_, _, block)| *block);
++    // Inodes: batched reads, parallel decode and CRC validation.
++    let inode_bytes = (inode_count as u64 - 1) * INODE_SIZE as u64;
++    let mut itypes = vec![0u16; inode_count as usize];
++    let mut nlinks = vec![0u32; inode_count as usize];
++    let mut ext_off = vec![0u32; inode_count as usize];
++    let mut ext_len = vec![0u8; inode_count as usize];
++    let mut accepted_extents: Vec<(u32, u32)> = Vec::new();
++    let mut inode_buf: Vec<u8> = Vec::new();
++    let mut inode_done: u64 = 0;
++    while inode_done < inode_bytes {
++        let take = (inode_bytes - inode_done).min(READ_CHUNK_BYTES as u64) as usize;
++        let slots = take / INODE_SIZE;
++        inode_buf.resize(slots * INODE_SIZE, 0);
++        read_exact_at(
++            reader,
++            sb.inode_table_offset() + INODE_SIZE as u64 + inode_done,
++            &mut inode_buf[..slots * INODE_SIZE],
++        )?;
++        let first = 1u32 + (inode_done / INODE_SIZE as u64) as u32;
++        let outs = process_inode_chunk(
++            &inode_buf[..slots * INODE_SIZE],
++            first,
++            sb.total_blocks,
++            data_start,
++            sb.inode_table_start,
++        )?;
++        let mut start_index = first as usize;
++        for out in outs {
++            let base = accepted_extents.len() as u32;
++            let len = out.itypes.len();
++            itypes[start_index..start_index + len].copy_from_slice(&out.itypes);
++            nlinks[start_index..start_index + len].copy_from_slice(&out.nlinks);
++            ext_len[start_index..start_index + len].copy_from_slice(&out.ext_len);
++            for (offset, rel) in out.ext_rel.iter().enumerate() {
++                ext_off[start_index + offset] = rel + base;
++            }
++            accepted_extents.extend_from_slice(&out.extents);
++            diagnostics.extend(out.diagnostics);
++            start_index += len;
++        }
++        inode_done += slots as u64 * INODE_SIZE as u64;
+     }
+ 
+-    // Breadth-first traversal from the root, stable queue order.
++    // Block ownership: ascending inode order, first owner wins.
++    let mut owners = vec![0u32; total_blocks as usize];
++    for inode in 1..inode_count {
++        let off = ext_off[inode as usize] as usize;
++        let len = ext_len[inode as usize] as usize;
++        for &(start, count) in &accepted_extents[off..off + len] {
++            for block in start..start + count {
++                let owner = &mut owners[block as usize];
++                if *owner == 0 {
++                    *owner = inode;
++                } else if *owner != inode {
++                    let first = *owner;
++                    diagnostics.push(Diagnostic::new(
++                        ErrorCode::BlockDupOwner,
++                        inode,
++                        block,
++                        format!("first={first}"),
++                    ));
++                }
++            }
++        }
++    }
++
++    // Directory slots and the block tasks that feed them.
++    let mut dir_slot = vec![u32::MAX; inode_count as usize];
++    let mut slots: Vec<Vec<Entry>> = Vec::new();
++    for inode in 1..inode_count {
++        if itypes[inode as usize] == TYPE_DIR {
++            dir_slot[inode as usize] = slots.len() as u32;
++            slots.push(Vec::new());
++        }
++    }
++    let mut tasks: Vec<Task> = Vec::new();
++    for inode in 1..inode_count {
++        if itypes[inode as usize] != TYPE_DIR {
++            continue;
++        }
++        let off = ext_off[inode as usize] as usize;
++        let len = ext_len[inode as usize] as usize;
++        for &(start, count) in &accepted_extents[off..off + len] {
++            for block in start..start + count {
++                tasks.push(Task { block, dir: inode });
++            }
++        }
++    }
++    tasks.sort_unstable_by_key(|task| (task.block, task.dir));
++
++    // Directory entries: batched block reads, parallel parse/CRC, merged in
++    // ascending block order so no per-directory sort is needed afterwards.
++    let mut referenced = vec![0u32; inode_count as usize];
++    let mut arena: Vec<u8> = Vec::new();
++    let mut dirent_count: u64 = 0;
++    let mut block_buf: Vec<u8> = Vec::new();
++    let mut cursor = 0usize;
++    while cursor < tasks.len() {
++        let chunk_start = tasks[cursor].block;
++        // Group tasks into a span of at most READ_CHUNK_BLOCKS blocks. Gaps
++        // inside the span are read too, which caps the number of positional
++        // reads on images with scattered directory blocks; the span always
++        // ends at the last needed block, so no unneeded tail bytes are read.
++        let block_limit = chunk_start as u64 + READ_CHUNK_BLOCKS as u64;
++        let mut end = cursor + 1;
++        while end < tasks.len() && (tasks[end].block as u64) < block_limit {
++            end += 1;
++        }
++        let last_block = tasks[end - 1].block;
++        let block_count = (last_block - chunk_start) as usize + 1;
++        let bytes = block_count * BLOCK_SIZE;
++        block_buf.resize(bytes, 0);
++        read_exact_at(
++            reader,
++            chunk_start as u64 * BLOCK_SIZE as u64,
++            &mut block_buf[..bytes],
++        )?;
++        let outs = process_dir_chunk(&tasks[cursor..end], &block_buf[..bytes], chunk_start)?;
++        for out in outs {
++            let arena_base = arena.len() as u32;
++            arena.extend_from_slice(&out.arena);
++            for pending in out.entries {
++                if pending.child < inode_count {
++                    let count = &mut referenced[pending.child as usize];
++                    *count = count.wrapping_add(1);
++                }
++                let slot = dir_slot[pending.dir as usize] as usize;
++                slots[slot].push(Entry {
++                    child: pending.child,
++                    block: pending.block,
++                    off: pending.off + arena_base,
++                    len: pending.len,
++                });
++            }
++            diagnostics.extend(out.diagnostics);
++            dirent_count += out.count;
++        }
++        cursor = end;
++    }
++
++    // Reachability: breadth-first from the root, identical queue order to the
++    // starter. Name checks and duplicate-name checks run only for reached
++    // directories.
+     let mut visited = vec![false; inode_count as usize];
+     let mut queue: VecDeque<u32> = VecDeque::new();
+-    visited[sb.root_inode as usize] = true;
+-    queue.push_back(sb.root_inode);
++    let root = sb.root_inode;
++    visited[root as usize] = true;
++    queue.push_back(root);
++    let mut seen: NameSet<'_> = HashMap::default();
+     while let Some(dir) = queue.pop_front() {
+-        let mut seen: HashMap<&[u8], ()> = HashMap::new();
+-        let entries = &dir_entries[dir as usize];
+-        for (name, child, block) in entries {
++        let slot = dir_slot[dir as usize];
++        if slot == u32::MAX {
++            continue;
++        }
++        let entries = &slots[slot as usize];
++        let capacity_floor = entries.len().saturating_mul(4).max(64);
++        if seen.capacity() > capacity_floor {
++            seen = HashMap::default();
++        } else {
++            seen.clear();
++        }
++        if entries.len() > seen.capacity() {
++            seen.reserve(entries.len());
++        }
++        let check_duplicates = entries.len() > 1;
++        for entry in entries {
++            let start = entry.off as usize;
++            let name = &arena[start..start + entry.len as usize];
+             if let Some(reason) = name_problem(name) {
+-                diagnostics.push(Diagnostic::new(ErrorCode::NameInvalid, dir, *block, reason));
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::NameInvalid,
++                    dir,
++                    entry.block,
++                    reason,
++                ));
+             }
+-            if seen.insert(name.as_slice(), ()).is_some() {
++            if check_duplicates && seen.insert(NameKey(name), ()).is_some() {
+                 diagnostics.push(Diagnostic::new(
+                     ErrorCode::DirDupName,
+                     dir,
+-                    *block,
++                    entry.block,
+                     format!("name={}", hex_name(name)),
+                 ));
+             }
+-            let child = *child;
++            let child = entry.child;
+             if child == 0 || child >= inode_count {
+                 diagnostics.push(Diagnostic::new(
+                     ErrorCode::DirentChild,
+                     dir,
+-                    *block,
++                    entry.block,
+                     format!("child={child}"),
+                 ));
+                 continue;
+@@ -269,47 +758,57 @@ pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
+     }
+ 
+     // Hard-link counts.
+-    for i in 1..inode_count {
+-        let itype = itypes[i as usize];
++    for inode in 1..inode_count {
++        let itype = itypes[inode as usize];
+         if itype != TYPE_FILE && itype != TYPE_DIR {
+             continue;
+         }
+-        let mut expect = referenced[i as usize];
+-        if i == sb.root_inode {
+-            expect += 1;
++        let mut expect = referenced[inode as usize];
++        if inode == root {
++            expect = expect.wrapping_add(1);
+         }
+-        if nlinks[i as usize] != expect {
++        let nlink = nlinks[inode as usize];
++        if nlink != expect {
+             diagnostics.push(Diagnostic::new(
+                 ErrorCode::NlinkMismatch,
+-                i,
++                inode,
+                 0,
+-                format!("have={},expect={}", nlinks[i as usize], expect),
++                format!("have={nlink},expect={expect}"),
+             ));
+         }
+     }
+ 
+     // Unreachable allocated inodes.
+-    for i in 1..inode_count {
+-        let itype = itypes[i as usize];
+-        if (itype == TYPE_FILE || itype == TYPE_DIR) && !visited[i as usize] {
++    for inode in 1..inode_count {
++        let itype = itypes[inode as usize];
++        if (itype == TYPE_FILE || itype == TYPE_DIR) && !visited[inode as usize] {
+             diagnostics.push(Diagnostic::new(
+                 ErrorCode::UnreachableInode,
+-                i,
++                inode,
+                 0,
+                 format!("type={itype}"),
+             ));
+         }
+     }
+ 
+-    // Bitmap consistency: metadata blocks must be allocated, data blocks are
+-    // allocated exactly when some inode owns them.
+-    for b in 0..total_blocks {
+-        let actual = (bitmap[b as usize / 8] >> (b % 8)) & 1 != 0;
+-        let expect = (b as u64) < data_start || owners.contains_key(&b);
++    // Bitmap consistency against metadata ranges and the owner table.
++    for block in 0..total_blocks {
++        let actual = (bitmap[(block / 8) as usize] >> (block % 8)) & 1 != 0;
++        let expect = (block as u64) < data_start || owners[block as usize] != 0;
+         if expect && !actual {
+-            diagnostics.push(Diagnostic::new(ErrorCode::BitmapMismatch, 0, b, "missing"));
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::BitmapMismatch,
++                0,
++                block,
++                "missing",
++            ));
+         } else if !expect && actual {
+-            diagnostics.push(Diagnostic::new(ErrorCode::BitmapMismatch, 0, b, "extra"));
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::BitmapMismatch,
++                0,
++                block,
++                "extra",
++            ));
+         }
+     }
+ 
+diff --git a/tests/engine_contract.rs b/tests/engine_contract.rs
+new file mode 100644
+index 0000000..d1f9398
+--- /dev/null
++++ b/tests/engine_contract.rs
+@@ -0,0 +1,1254 @@
++//! Black-box contract tests for the BarrowFS fsck engine.
++//!
++//! Everything here goes through the public API only. An independent oracle
++//! mirrors the documented conservative semantics, and the candidate's canonical
++//! report bytes must match the oracle on valid, corrupted and fuzzed images.
++//! Additional tests pin the specific traps called out by the task: duplicate
++//! names are per-directory, every later block owner is reported, and traversal
++//! does not stop at a fixed depth.
++
++use barrowfs::format::*;
++use barrowfs::image_gen;
++use barrowfs::{check_image, FsError, ImageReader};
++use std::collections::{BTreeMap, HashMap, VecDeque};
++use std::sync::atomic::{AtomicU64, Ordering};
++
++static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
++
++fn temp_path(tag: &str) -> std::path::PathBuf {
++    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
++    std::env::temp_dir().join(format!(
++        "barrowfs-contract-{}-{}-{}.img",
++        std::process::id(),
++        tag,
++        seq
++    ))
++}
++
++fn generate(preset: &str, seed: u64) -> (Vec<u8>, image_gen::ImageSummary) {
++    let path = temp_path(preset);
++    let _ = std::fs::remove_file(&path);
++    let summary = image_gen::generate(preset, seed, &path).expect("generate image");
++    let data = std::fs::read(&path).expect("read generated image");
++    let _ = std::fs::remove_file(&path);
++    assert_eq!(data.len() as u64, summary.bytes);
++    (data, summary)
++}
++
++fn tiny_image() -> Vec<u8> {
++    generate("tiny", 7).0
++}
++
++struct MemReader<'a> {
++    data: &'a [u8],
++    reads: usize,
++    max_read: usize,
++}
++
++impl<'a> MemReader<'a> {
++    fn new(data: &'a [u8]) -> Self {
++        MemReader {
++            data,
++            reads: 0,
++            max_read: 0,
++        }
++    }
++
++    fn limited(data: &'a [u8], max_read: usize) -> Self {
++        MemReader {
++            data,
++            reads: 0,
++            max_read,
++        }
++    }
++}
++
++impl ImageReader for MemReader<'_> {
++    fn len(&self) -> u64 {
++        self.data.len() as u64
++    }
++
++    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
++        self.reads += 1;
++        let off = offset as usize;
++        if off >= self.data.len() {
++            return Ok(0);
++        }
++        let mut n = buf.len().min(self.data.len() - off);
++        if self.max_read > 0 {
++            n = n.min(self.max_read);
++        }
++        buf[..n].copy_from_slice(&self.data[off..off + n]);
++        Ok(n)
++    }
++}
++
++fn check_report(data: &[u8]) -> Report {
++    let mut reader = MemReader::new(data);
++    check_image(&mut reader).expect("check_image on a full image")
++}
++
++fn check_bytes(data: &[u8]) -> Result<Vec<u8>, ()> {
++    let mut reader = MemReader::new(data);
++    match check_image(&mut reader) {
++        Ok(report) => Ok(report.to_bytes()),
++        Err(_) => Err(()),
++    }
++}
++
++fn oracle_bytes(data: &[u8]) -> Result<Vec<u8>, ()> {
++    match oracle_check(data) {
++        Ok(report) => Ok(report.to_bytes()),
++        Err(_) => Err(()),
++    }
++}
++
++fn assert_matches_oracle(label: &str, data: &[u8]) {
++    assert_eq!(
++        check_bytes(data),
++        oracle_bytes(data),
++        "candidate and oracle disagree for {label}"
++    );
++}
++
++fn inode_offset(sb: &Superblock, inode: u32) -> usize {
++    (sb.inode_table_offset() + inode as u64 * INODE_SIZE as u64) as usize
++}
++
++fn inode_block(sb: &Superblock, inode: u32) -> u32 {
++    (sb.inode_table_start + inode as u64 / INODES_PER_BLOCK as u64) as u32
++}
++
++fn set_u16(buf: &mut [u8], off: usize, value: u16) {
++    buf[off..off + 2].copy_from_slice(&value.to_le_bytes());
++}
++
++fn set_u32(buf: &mut [u8], off: usize, value: u32) {
++    buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
++}
++
++fn set_u64(buf: &mut [u8], off: usize, value: u64) {
++    buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
++}
++
++fn fix_superblock_crc(data: &mut [u8]) {
++    let crc = crc32c(&data[0..72]);
++    data[72..76].copy_from_slice(&crc.to_le_bytes());
++}
++
++fn fix_inode_crc(data: &mut [u8], sb: &Superblock, inode: u32) {
++    let base = inode_offset(sb, inode);
++    let crc = crc32c_parts(&[&data[base..base + 16], &data[base + 20..base + INODE_SIZE]]);
++    data[base + 16..base + 20].copy_from_slice(&crc.to_le_bytes());
++}
++
++fn mutate_inode(data: &mut [u8], sb: &Superblock, inode: u32, f: impl FnOnce(&mut [u8])) {
++    let base = inode_offset(sb, inode);
++    f(&mut data[base..base + INODE_SIZE]);
++    fix_inode_crc(data, sb, inode);
++}
++
++fn fix_dirent_crc(data: &mut [u8], block: u32) {
++    let base = block as usize * BLOCK_SIZE;
++    let crc = crc32c_parts(&[&data[base..base + 12], &data[base + 16..base + BLOCK_SIZE]]);
++    data[base + 12..base + 16].copy_from_slice(&crc.to_le_bytes());
++}
++
++fn mutate_dirent_block(data: &mut [u8], block: u32, f: impl FnOnce(&mut [u8])) {
++    let base = block as usize * BLOCK_SIZE;
++    f(&mut data[base..base + BLOCK_SIZE]);
++    fix_dirent_crc(data, block);
++}
++
++fn inode_extent_start(data: &[u8], sb: &Superblock, inode: u32) -> u64 {
++    let base = inode_offset(sb, inode);
++    decode_inode(&data[base..base + INODE_SIZE])
++        .extents
++        .first()
++        .map(|extent| extent.start)
++        .unwrap_or(0)
++}
++
++// ---------------------------------------------------------------------------
++// Independent oracle: the documented conservative semantics, written against
++// the public format helpers.
++// ---------------------------------------------------------------------------
++
++fn read_exact_at(reader: &mut dyn ImageReader, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
++    let mut done = 0;
++    while done < buf.len() {
++        let n = reader.read_at(offset + done as u64, &mut buf[done..])?;
++        if n == 0 {
++            return Err(FsError::Io(std::io::Error::new(
++                std::io::ErrorKind::UnexpectedEof,
++                "short read",
++            )));
++        }
++        done += n;
++    }
++    Ok(())
++}
++
++fn oracle_name_problem(name: &[u8]) -> Option<&'static str> {
++    if name.is_empty() {
++        Some("empty")
++    } else if name.len() > MAX_NAME {
++        Some("too_long")
++    } else if name.contains(&0) {
++        Some("nul")
++    } else if name.contains(&b'/') {
++        Some("slash")
++    } else {
++        None
++    }
++}
++
++fn oracle_hex_name(name: &[u8]) -> String {
++    let mut out = String::new();
++    for byte in name {
++        out.push_str(&format!("{byte:02x}"));
++    }
++    out
++}
++
++fn oracle_ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
++    a_start < b_start + b_len && b_start < a_start + a_len
++}
++
++fn oracle_check(data: &[u8]) -> Result<Report, FsError> {
++    let mut reader = MemReader::new(data);
++    let mut sb_block = [0u8; BLOCK_SIZE];
++    read_exact_at(&mut reader, 0, &mut sb_block)?;
++    let sb = parse_superblock(&sb_block)?;
++    let total_blocks = sb.total_blocks as u32;
++    let inode_count = sb.inode_count as u32;
++    let data_start = sb.data_start();
++    let mut diagnostics: Vec<Diagnostic> = Vec::new();
++
++    let mut bitmap = vec![0u8; sb.bitmap_blocks as usize * BLOCK_SIZE];
++    for block in 0..sb.bitmap_blocks {
++        let off = (sb.bitmap_start + block) * BLOCK_SIZE as u64;
++        let dst = &mut bitmap[block as usize * BLOCK_SIZE..(block as usize + 1) * BLOCK_SIZE];
++        read_exact_at(&mut reader, off, dst)?;
++    }
++
++    let mut itypes = vec![0u16; inode_count as usize];
++    let mut nlinks = vec![0u32; inode_count as usize];
++    let mut extents: Vec<Vec<Extent>> = vec![Vec::new(); inode_count as usize];
++    let mut owners: BTreeMap<u32, u32> = BTreeMap::new();
++    for inode in 1..inode_count {
++        let mut raw = [0u8; INODE_SIZE];
++        let off = sb.inode_table_offset() + inode as u64 * INODE_SIZE as u64;
++        read_exact_at(&mut reader, off, &mut raw)?;
++        let decoded = decode_inode(&raw);
++        itypes[inode as usize] = decoded.itype;
++        nlinks[inode as usize] = decoded.nlink;
++        if decoded.itype == TYPE_FREE {
++            continue;
++        }
++        if !decoded.crc_ok {
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::InodeChecksum,
++                inode,
++                inode_block(&sb, inode),
++                "crc",
++            ));
++        }
++        if decoded.itype != TYPE_FILE && decoded.itype != TYPE_DIR {
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::InodeType,
++                inode,
++                inode_block(&sb, inode),
++                format!("type={}", decoded.itype),
++            ));
++        }
++        if decoded.ext_count as usize > MAX_EXTENTS {
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::ExtentRange,
++                inode,
++                0,
++                format!("extents={}", decoded.ext_count),
++            ));
++        }
++        let mut accepted: Vec<Extent> = Vec::new();
++        for slot in 0..(decoded.ext_count as usize).min(MAX_EXTENTS) {
++            let ext = decoded.extents[slot];
++            let valid_range = ext.count > 0
++                && ext.start >= data_start
++                && ext
++                    .start
++                    .checked_add(ext.count as u64)
++                    .is_some_and(|end| end <= sb.total_blocks);
++            if !valid_range {
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::ExtentRange,
++                    inode,
++                    0,
++                    format!("start={},count={}", ext.start, ext.count),
++                ));
++                continue;
++            }
++            let mut overlap = false;
++            for prev in &accepted {
++                if oracle_ranges_overlap(prev.start, prev.count as u64, ext.start, ext.count as u64)
++                {
++                    overlap = true;
++                }
++            }
++            if overlap {
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::ExtentOverlap,
++                    inode,
++                    0,
++                    format!("start={},count={}", ext.start, ext.count),
++                ));
++            }
++            accepted.push(ext);
++            for block in ext.start..ext.start + ext.count as u64 {
++                let block = block as u32;
++                match owners.get(&block) {
++                    None => {
++                        owners.insert(block, inode);
++                    }
++                    Some(&first) if first != inode => {
++                        diagnostics.push(Diagnostic::new(
++                            ErrorCode::BlockDupOwner,
++                            inode,
++                            block,
++                            format!("first={first}"),
++                        ));
++                    }
++                    Some(_) => {}
++                }
++            }
++        }
++        extents[inode as usize] = accepted;
++    }
++
++    let mut dir_entries: Vec<Vec<(Vec<u8>, u32, u32)>> = vec![Vec::new(); inode_count as usize];
++    let mut dirent_count: u64 = 0;
++    let mut referenced = vec![0u32; inode_count as usize];
++    let mut block_buf = [0u8; BLOCK_SIZE];
++    for dir in 1..inode_count {
++        if itypes[dir as usize] != TYPE_DIR {
++            continue;
++        }
++        for ext in &extents[dir as usize] {
++            for block in ext.start..ext.start + ext.count as u64 {
++                read_exact_at(&mut reader, block * BLOCK_SIZE as u64, &mut block_buf)?;
++                match parse_dirent_block(&block_buf, dir) {
++                    Err(reason) => diagnostics.push(Diagnostic::new(
++                        ErrorCode::BlockBad,
++                        dir,
++                        block as u32,
++                        reason,
++                    )),
++                    Ok(entries) => {
++                        for entry in entries {
++                            if entry.child != 0 && (entry.child as usize) < inode_count as usize {
++                                referenced[entry.child as usize] += 1;
++                            }
++                            dir_entries[dir as usize].push((
++                                entry.name.to_vec(),
++                                entry.child,
++                                block as u32,
++                            ));
++                            dirent_count += 1;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    for entries in &mut dir_entries {
++        entries.sort_by_key(|(_, _, block)| *block);
++    }
++
++    let mut visited = vec![false; inode_count as usize];
++    let mut queue: VecDeque<u32> = VecDeque::new();
++    visited[sb.root_inode as usize] = true;
++    queue.push_back(sb.root_inode);
++    while let Some(dir) = queue.pop_front() {
++        let mut seen: HashMap<&[u8], ()> = HashMap::new();
++        for (name, child, block) in &dir_entries[dir as usize] {
++            if let Some(reason) = oracle_name_problem(name) {
++                diagnostics.push(Diagnostic::new(ErrorCode::NameInvalid, dir, *block, reason));
++            }
++            if seen.insert(name.as_slice(), ()).is_some() {
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::DirDupName,
++                    dir,
++                    *block,
++                    format!("name={}", oracle_hex_name(name)),
++                ));
++            }
++            let child = *child;
++            if child == 0 || child >= inode_count {
++                diagnostics.push(Diagnostic::new(
++                    ErrorCode::DirentChild,
++                    dir,
++                    *block,
++                    format!("child={child}"),
++                ));
++                continue;
++            }
++            if itypes[child as usize] == TYPE_DIR {
++                if visited[child as usize] {
++                    diagnostics.push(Diagnostic::new(
++                        ErrorCode::DirCycle,
++                        dir,
++                        0,
++                        format!("child={child}"),
++                    ));
++                } else {
++                    visited[child as usize] = true;
++                    queue.push_back(child);
++                }
++            } else {
++                visited[child as usize] = true;
++            }
++        }
++    }
++
++    for inode in 1..inode_count {
++        let itype = itypes[inode as usize];
++        if itype != TYPE_FILE && itype != TYPE_DIR {
++            continue;
++        }
++        let mut expect = referenced[inode as usize];
++        if inode == sb.root_inode {
++            expect += 1;
++        }
++        if nlinks[inode as usize] != expect {
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::NlinkMismatch,
++                inode,
++                0,
++                format!("have={},expect={}", nlinks[inode as usize], expect),
++            ));
++        }
++    }
++
++    for inode in 1..inode_count {
++        let itype = itypes[inode as usize];
++        if (itype == TYPE_FILE || itype == TYPE_DIR) && !visited[inode as usize] {
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::UnreachableInode,
++                inode,
++                0,
++                format!("type={itype}"),
++            ));
++        }
++    }
++
++    for block in 0..total_blocks {
++        let actual = (bitmap[block as usize / 8] >> (block % 8)) & 1 != 0;
++        let expect = (block as u64) < data_start || owners.contains_key(&block);
++        if expect && !actual {
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::BitmapMismatch,
++                0,
++                block,
++                "missing",
++            ));
++        } else if !expect && actual {
++            diagnostics.push(Diagnostic::new(
++                ErrorCode::BitmapMismatch,
++                0,
++                block,
++                "extra",
++            ));
++        }
++    }
++
++    Ok(Report::new(
++        total_blocks,
++        inode_count,
++        dirent_count,
++        diagnostics,
++    ))
++}
++
++// ---------------------------------------------------------------------------
++// Small hand-built images.
++// ---------------------------------------------------------------------------
++
++enum DirBlock {
++    Entries(Vec<(u32, Vec<u8>)>),
++    Raw(Vec<u8>),
++}
++
++struct InodeSpec {
++    itype: u16,
++    blocks: Vec<DirBlock>,
++    nlink: Option<u32>,
++}
++
++fn dir_with(entries: Vec<(u32, Vec<u8>)>) -> InodeSpec {
++    InodeSpec {
++        itype: TYPE_DIR,
++        blocks: vec![DirBlock::Entries(entries)],
++        nlink: None,
++    }
++}
++
++fn empty_dir() -> InodeSpec {
++    InodeSpec {
++        itype: TYPE_DIR,
++        blocks: Vec::new(),
++        nlink: None,
++    }
++}
++
++fn plain_file() -> InodeSpec {
++    InodeSpec {
++        itype: TYPE_FILE,
++        blocks: Vec::new(),
++        nlink: None,
++    }
++}
++
++fn raw_dirent_block(owner: u32, records: &[(u32, &[u8], usize)]) -> Vec<u8> {
++    let mut block = vec![0u8; BLOCK_SIZE];
++    block[0..4].copy_from_slice(&DIRENT_MAGIC.to_le_bytes());
++    block[4..8].copy_from_slice(&owner.to_le_bytes());
++    let mut off = DIRENT_HEADER;
++    for (child, name, reclen) in records {
++        assert!(*reclen >= 8 + name.len());
++        assert_eq!(*reclen % 4, 0);
++        assert!(off + *reclen <= BLOCK_SIZE);
++        block[off..off + 4].copy_from_slice(&child.to_le_bytes());
++        block[off + 4..off + 6].copy_from_slice(&(name.len() as u16).to_le_bytes());
++        block[off + 6..off + 8].copy_from_slice(&(*reclen as u16).to_le_bytes());
++        block[off + 8..off + 8 + name.len()].copy_from_slice(name);
++        off += *reclen;
++    }
++    let crc = crc32c_parts(&[&block[0..12], &block[16..BLOCK_SIZE]]);
++    block[12..16].copy_from_slice(&crc.to_le_bytes());
++    block
++}
++
++fn build_image(specs: &[InodeSpec]) -> Vec<u8> {
++    let inode_count = specs.len() as u64 + 1;
++    let inode_table_blocks = Superblock::required_inode_table_blocks(inode_count);
++    let data_blocks: u64 = specs.iter().map(|spec| spec.blocks.len() as u64).sum();
++    let mut bitmap_blocks = 1u64;
++    let mut total_blocks;
++    let inode_table_start;
++    let data_start;
++    loop {
++        let start = 1 + bitmap_blocks;
++        let ds = start + inode_table_blocks;
++        total_blocks = ds + data_blocks + 8;
++        let needed = Superblock::required_bitmap_blocks(total_blocks);
++        if needed == bitmap_blocks {
++            inode_table_start = start;
++            data_start = ds;
++            break;
++        }
++        bitmap_blocks = needed;
++    }
++    let mut data = vec![0u8; total_blocks as usize * BLOCK_SIZE];
++    let sb = Superblock {
++        version: FORMAT_VERSION,
++        block_size: BLOCK_SIZE as u32,
++        total_blocks,
++        bitmap_start: 1,
++        bitmap_blocks,
++        inode_table_start,
++        inode_count,
++        inode_table_blocks,
++        root_inode: ROOT_INODE,
++        flags: 1,
++    };
++    {
++        let mut block = [0u8; BLOCK_SIZE];
++        encode_superblock(&mut block, &sb);
++        data[0..BLOCK_SIZE].copy_from_slice(&block);
++    }
++
++    let mut referenced = vec![0u32; inode_count as usize];
++    for spec in specs {
++        for block in &spec.blocks {
++            if let DirBlock::Entries(entries) = block {
++                for (child, _) in entries {
++                    if *child != 0 && (*child as u64) < inode_count {
++                        referenced[*child as usize] += 1;
++                    }
++                }
++            }
++        }
++    }
++
++    let mut next_block = data_start;
++    let mut inode_extents: Vec<Vec<Extent>> = vec![Vec::new(); inode_count as usize];
++    for (index, spec) in specs.iter().enumerate() {
++        let inode = index as u32 + 1;
++        if spec.blocks.is_empty() {
++            continue;
++        }
++        let first_block = next_block;
++        for block_spec in &spec.blocks {
++            let mut block = [0u8; BLOCK_SIZE];
++            match block_spec {
++                DirBlock::Entries(entries) => {
++                    let refs: Vec<(u32, &[u8])> = entries
++                        .iter()
++                        .map(|(child, name)| (*child, name.as_slice()))
++                        .collect();
++                    encode_dirent_block(&mut block, inode, &refs).expect("encode dirent block");
++                }
++                DirBlock::Raw(bytes) => {
++                    assert_eq!(bytes.len(), BLOCK_SIZE);
++                    block.copy_from_slice(bytes);
++                }
++            }
++            let off = next_block as usize * BLOCK_SIZE;
++            data[off..off + BLOCK_SIZE].copy_from_slice(&block);
++            next_block += 1;
++        }
++        inode_extents[inode as usize].push(Extent {
++            start: first_block,
++            count: spec.blocks.len() as u32,
++        });
++    }
++
++    // All metadata and data blocks are allocated; the 8 tail blocks are free.
++    for block in 0..(data_start + data_blocks) {
++        let index = block as usize;
++        data[BLOCK_SIZE + index / 8] |= 1 << (index % 8);
++    }
++
++    let table_offset = inode_table_start as usize * BLOCK_SIZE;
++    for (index, spec) in specs.iter().enumerate() {
++        let inode = index as u32 + 1;
++        let nlink = spec.nlink.unwrap_or_else(|| {
++            let mut expect = referenced[inode as usize];
++            if inode == ROOT_INODE {
++                expect += 1;
++            }
++            expect
++        });
++        let mut raw = [0u8; INODE_SIZE];
++        encode_inode(
++            &mut raw,
++            spec.itype,
++            nlink,
++            0,
++            &inode_extents[inode as usize],
++        );
++        let off = table_offset + inode as usize * INODE_SIZE;
++        data[off..off + INODE_SIZE].copy_from_slice(&raw);
++    }
++    data
++}
++
++// ---------------------------------------------------------------------------
++// Tests.
++// ---------------------------------------------------------------------------
++
++#[test]
++fn tiny_image_matches_oracle_and_is_clean() {
++    let data = tiny_image();
++    let report = check_report(&data);
++    assert!(
++        report.diagnostics.is_empty(),
++        "unexpected diagnostics: {:?}",
++        report.diagnostics
++    );
++    assert_eq!(report.inode_count, 64);
++    assert_eq!(report.dirent_count, 65);
++    assert_matches_oracle("tiny-valid", &data);
++}
++
++#[test]
++fn corruption_matrix_matches_oracle() {
++    let base = tiny_image();
++    let sb = parse_superblock(&base[..BLOCK_SIZE]).expect("superblock");
++    let root_block = inode_extent_start(&base, &sb, 1) as u32;
++    let total_blocks = sb.total_blocks as u32;
++    let root_off = root_block as usize * BLOCK_SIZE;
++    let bitmap_off = (sb.bitmap_start * BLOCK_SIZE as u64) as usize;
++
++    // Inode zero is outside the checked range.
++    let mut d = base.clone();
++    let zero = inode_offset(&sb, 0);
++    for byte in &mut d[zero..zero + INODE_SIZE] {
++        *byte = 0xab;
++    }
++    assert_matches_oracle("inode-zero-ignored", &d);
++
++    // Bad inode checksum.
++    let mut d = base.clone();
++    let off = inode_offset(&sb, 5);
++    d[off + 20] ^= 0x5a;
++    assert_matches_oracle("inode-crc", &d);
++    let report = check_report(&d);
++    assert!(report
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::InodeChecksum
++            && x.inode == 5
++            && x.block == inode_block(&sb, 5)
++            && x.detail == "crc"));
++
++    // Unknown inode type with a repaired checksum.
++    let mut d = base.clone();
++    mutate_inode(&mut d, &sb, 5, |raw| set_u16(raw, 0, 7));
++    assert_matches_oracle("inode-type", &d);
++    let report = check_report(&d);
++    assert!(report
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::InodeType && x.inode == 5 && x.detail == "type=7"));
++
++    // Free inodes skip checksum and extent validation entirely.
++    let mut d = base.clone();
++    mutate_inode(&mut d, &sb, 5, |raw| set_u16(raw, 0, TYPE_FREE));
++    d[inode_offset(&sb, 5) + 20] ^= 0x7f;
++    assert_matches_oracle("inode-free-skip", &d);
++    assert!(check_report(&d).diagnostics.is_empty());
++
++    // Zero-length extent.
++    let mut d = base.clone();
++    let original_start = inode_extent_start(&base, &sb, 2);
++    mutate_inode(&mut d, &sb, 2, |raw| set_u32(raw, 32, 0));
++    assert_matches_oracle("extent-zero-count", &d);
++    let report = check_report(&d);
++    assert!(report
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::ExtentRange
++            && x.inode == 2
++            && x.detail == format!("start={original_start},count=0")));
++
++    // Extent range below the data area and past the end of the image.
++    let mut d = base.clone();
++    mutate_inode(&mut d, &sb, 2, |raw| set_u64(raw, 24, 0));
++    assert_matches_oracle("extent-below-data", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::ExtentRange && x.detail == "start=0,count=1"));
++
++    let mut d = base.clone();
++    mutate_inode(&mut d, &sb, 2, |raw| {
++        set_u64(raw, 24, total_blocks as u64);
++    });
++    assert_matches_oracle("extent-past-end", &d);
++
++    // ext_count beyond the six available slots.
++    let mut d = base.clone();
++    mutate_inode(&mut d, &sb, 2, |raw| set_u16(raw, 2, 7));
++    assert_matches_oracle("extent-count-seven", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::ExtentRange && x.detail == "extents=7"));
++
++    // Overlapping extents within one inode: the second extent is reported but
++    // is still accepted, so its blocks are read twice.
++    let mut d = base.clone();
++    let extent_block: [u8; 16] = base[inode_offset(&sb, 2) + 24..inode_offset(&sb, 2) + 40]
++        .try_into()
++        .expect("extent bytes");
++    mutate_inode(&mut d, &sb, 2, |raw| {
++        set_u16(raw, 2, 2);
++        raw[40..56].copy_from_slice(&extent_block);
++    });
++    assert_matches_oracle("extent-overlap", &d);
++    let report = check_report(&d);
++    assert!(report
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::ExtentOverlap && x.inode == 2));
++
++    // A block shared by two later file inodes must be reported for each of
++    // them, always naming the first owner.
++    let mut d = base.clone();
++    let share = |data: &mut [u8], inode: u32| {
++        mutate_inode(data, &sb, inode, |raw| {
++            set_u16(raw, 2, 1);
++            set_u64(raw, 24, root_block as u64);
++            set_u32(raw, 32, 1);
++        });
++    };
++    share(&mut d, 5);
++    share(&mut d, 6);
++    assert_matches_oracle("block-dup-owner", &d);
++    let report = check_report(&d);
++    let dups: Vec<(u32, u32, String)> = report
++        .diagnostics
++        .iter()
++        .filter(|x| x.code == ErrorCode::BlockDupOwner)
++        .map(|x| (x.inode, x.block, x.detail.clone()))
++        .collect();
++    assert_eq!(
++        dups,
++        vec![
++            (5, root_block, "first=1".to_string()),
++            (6, root_block, "first=1".to_string()),
++        ]
++    );
++
++    // Bad directory-entry blocks and their reason precedence.
++    let mut d = base.clone();
++    d[root_off] ^= 0xff;
++    assert_matches_oracle("dir-magic", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::BlockBad
++            && x.inode == 1
++            && x.block == root_block
++            && x.detail == "magic"));
++
++    let mut d = base.clone();
++    set_u32(&mut d, root_off + 4, 9999);
++    assert_matches_oracle("dir-owner", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::BlockBad && x.detail == "owner"));
++
++    let mut d = base.clone();
++    d[root_off + 20] ^= 0x11;
++    assert_matches_oracle("dir-crc", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::BlockBad && x.detail == "crc"));
++
++    let mut d = base.clone();
++    mutate_dirent_block(&mut d, root_block, |block| set_u16(block, 22, 3));
++    assert_matches_oracle("dir-layout-short-reclen", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::BlockBad && x.detail == "layout"));
++
++    let mut d = base.clone();
++    mutate_dirent_block(&mut d, root_block, |block| set_u16(block, 22, 4092));
++    assert_matches_oracle("dir-layout-past-end", &d);
++
++    // Invalid names (nul, slash, empty) in otherwise well-formed records.
++    let mut d = base.clone();
++    mutate_dirent_block(&mut d, root_block, |block| block[24] = 0);
++    assert_matches_oracle("name-nul", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::NameInvalid && x.detail == "nul"));
++
++    let mut d = base.clone();
++    mutate_dirent_block(&mut d, root_block, |block| block[24] = b'/');
++    assert_matches_oracle("name-slash", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::NameInvalid && x.detail == "slash"));
++
++    let mut d = base.clone();
++    mutate_dirent_block(&mut d, root_block, |block| set_u16(block, 20, 0));
++    assert_matches_oracle("name-empty", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::NameInvalid && x.detail == "empty"));
++
++    // Duplicate name within one directory (the second record is reported).
++    let mut d = base.clone();
++    let first_name: Vec<u8> = base[root_off + 24..root_off + 24 + 9].to_vec();
++    mutate_dirent_block(&mut d, root_block, |block| {
++        block[16 + 20 + 8..16 + 20 + 8 + 9].copy_from_slice(&first_name);
++    });
++    assert_matches_oracle("name-duplicate", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::DirDupName
++            && x.inode == 1
++            && x.block == root_block
++            && x.detail.starts_with("name=")));
++
++    // Out-of-range child.
++    let mut d = base.clone();
++    mutate_dirent_block(&mut d, root_block, |block| set_u32(block, 16, 9999));
++    assert_matches_oracle("child-out-of-range", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::DirentChild
++            && x.inode == 1
++            && x.block == root_block
++            && x.detail == "child=9999"));
++
++    // A directory entry pointing back at the root reports a cycle.
++    let mut d = base.clone();
++    mutate_dirent_block(&mut d, root_block, |block| set_u32(block, 16, 1));
++    assert_matches_oracle("dir-cycle-self", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::DirCycle
++            && x.inode == 1
++            && x.block == 0
++            && x.detail == "child=1"));
++
++    // Child zero records are dropped before counting anything.
++    let mut d = base.clone();
++    mutate_dirent_block(&mut d, root_block, |block| set_u32(block, 16, 0));
++    assert_matches_oracle("child-zero", &d);
++
++    // A directory that becomes unreachable after its parent link changes.
++    let mut d = base.clone();
++    mutate_dirent_block(&mut d, root_block, |block| set_u32(block, 16, 3));
++    assert_matches_oracle("unreachable-dir", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::UnreachableInode && x.inode == 2 && x.detail == "type=2"));
++
++    // Bad hard-link count.
++    let mut d = base.clone();
++    mutate_inode(&mut d, &sb, 5, |raw| set_u32(raw, 4, 7));
++    assert_matches_oracle("nlink-bad", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::NlinkMismatch
++            && x.inode == 5
++            && x.detail == "have=7,expect=2"));
++
++    // Bitmap missing / extra bits.
++    let mut d = base.clone();
++    d[bitmap_off + (root_block / 8) as usize] &= !(1u8 << (root_block % 8));
++    assert_matches_oracle("bitmap-missing", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::BitmapMismatch
++            && x.inode == 0
++            && x.block == root_block
++            && x.detail == "missing"));
++
++    let mut d = base.clone();
++    let extra = total_blocks - 1;
++    d[bitmap_off + (extra / 8) as usize] |= 1u8 << (extra % 8);
++    assert_matches_oracle("bitmap-extra", &d);
++    assert!(check_report(&d)
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::BitmapMismatch
++            && x.inode == 0
++            && x.block == extra
++            && x.detail == "extra"));
++
++    // Fatal superblock inconsistencies.
++    for (label, mutate) in [("sb-magic", 0usize), ("sb-crc", 68usize)] {
++        let mut d = base.clone();
++        d[mutate] ^= 0xff;
++        assert_matches_oracle(label, &d);
++        let mut reader = MemReader::new(&d);
++        assert!(matches!(
++            check_image(&mut reader),
++            Err(FsError::Superblock(_))
++        ));
++    }
++    for (label, off, value) in [
++        ("sb-version", 8usize, 2u32),
++        ("sb-block-size", 12, 8192),
++        ("sb-root-zero", 64, 0),
++        ("sb-root-oob", 64, 9999),
++    ] {
++        let mut d = base.clone();
++        set_u32(&mut d, off, value);
++        fix_superblock_crc(&mut d);
++        assert_matches_oracle(label, &d);
++        let mut reader = MemReader::new(&d);
++        assert!(matches!(
++            check_image(&mut reader),
++            Err(FsError::Superblock(_))
++        ));
++    }
++
++    // Truncated images: both the candidate and the oracle must fail cleanly.
++    for keep_blocks in [0usize, 1, 2, 3] {
++        let mut d = base.clone();
++        d.truncate(keep_blocks * BLOCK_SIZE);
++        assert_matches_oracle("truncated", &d);
++    }
++    let mut d = base.clone();
++    d.truncate(base.len() - 4096);
++    assert_matches_oracle("truncated-last-dir-block", &d);
++    assert!(check_bytes(&d).is_err());
++}
++
++#[test]
++fn random_mutations_match_oracle() {
++    let base = tiny_image();
++    let sb = parse_superblock(&base[..BLOCK_SIZE]).expect("superblock");
++    let data_start = sb.data_start() as u32;
++    let mut state = 0x9e37_79b9_7f4a_7c15u64;
++    let mut next = move || {
++        state ^= state << 13;
++        state ^= state >> 7;
++        state ^= state << 17;
++        state
++    };
++
++    for case in 0..80 {
++        let mut d = base.clone();
++        let span = d.len() - BLOCK_SIZE;
++        let pos = BLOCK_SIZE + (next() as usize % span);
++        d[pos] ^= 0x5a;
++        assert_matches_oracle(&format!("fuzz-flip-{case}"), &d);
++    }
++
++    for case in 0..80 {
++        let mut d = base.clone();
++        let inode = 1 + (next() % (sb.inode_count - 1)) as u32;
++        let mut field = (next() % 124) as usize;
++        if field >= 16 {
++            field += 4;
++        }
++        let base_off = inode_offset(&sb, inode);
++        d[base_off + field] ^= 1 << (next() % 8);
++        fix_inode_crc(&mut d, &sb, inode);
++        assert_matches_oracle(&format!("fuzz-inode-{case}"), &d);
++    }
++
++    for case in 0..80 {
++        let mut d = base.clone();
++        let block = data_start + (next() % 4) as u32;
++        let span = BLOCK_SIZE as u64 - 12;
++        let pos = (next() % span) as usize;
++        let base_off = block as usize * BLOCK_SIZE;
++        d[base_off + pos] ^= 1 << (next() % 8);
++        fix_dirent_crc(&mut d, block);
++        assert_matches_oracle(&format!("fuzz-dirent-{case}"), &d);
++    }
++}
++
++#[test]
++fn cross_directory_duplicate_names_are_not_reported() {
++    let specs = vec![
++        dir_with(vec![(2, b"d2".to_vec()), (3, b"d3".to_vec())]),
++        dir_with(vec![(4, b"same".to_vec())]),
++        dir_with(vec![(5, b"same".to_vec())]),
++        plain_file(),
++        plain_file(),
++    ];
++    let data = build_image(&specs);
++    assert_matches_oracle("cross-dir-names", &data);
++    let report = check_report(&data);
++    assert!(
++        report.diagnostics.is_empty(),
++        "cross-directory names must not count as duplicates: {:?}",
++        report.diagnostics
++    );
++    assert_eq!(report.dirent_count, 4);
++}
++
++#[test]
++fn deep_directory_chain_is_fully_traversed() {
++    const DIRS: u32 = 1200;
++    let mut specs: Vec<InodeSpec> = (1..=DIRS)
++        .map(|inode| {
++            if inode < DIRS {
++                dir_with(vec![(inode + 1, format!("d{inode}").into_bytes())])
++            } else {
++                dir_with(vec![(DIRS + 1, b"leaf".to_vec())])
++            }
++        })
++        .collect();
++    specs.push(plain_file());
++    let data = build_image(&specs);
++    assert_matches_oracle("deep-chain", &data);
++    let report = check_report(&data);
++    assert!(
++        report.diagnostics.is_empty(),
++        "deep chain must be fully reachable: {:?}",
++        report.diagnostics
++    );
++    assert_eq!(report.inode_count, DIRS + 2);
++    assert_eq!(report.dirent_count, DIRS as u64);
++}
++
++#[test]
++fn skewed_stress_image_is_clean_and_matches_oracle() {
++    let (data, summary) = generate("skewed", 1);
++    let report = check_report(&data);
++    assert!(
++        report.diagnostics.is_empty(),
++        "skewed image should be clean, got {} diagnostics, first: {:?}",
++        report.diagnostics.len(),
++        report.diagnostics.iter().take(5).collect::<Vec<_>>()
++    );
++    assert_eq!(report.inode_count, summary.inode_count);
++    assert_eq!(report.total_blocks, summary.total_blocks);
++    assert_eq!(report.dirent_count, summary.dirent_count);
++    assert_eq!(report.to_bytes(), check_report(&data).to_bytes());
++    assert_matches_oracle("skewed-valid", &data);
++}
++
++#[test]
++fn invalid_names_in_raw_blocks_match_oracle() {
++    // A 256-byte name is longer than MAX_NAME but fits a valid record.
++    let long_name = vec![b'a'; 256];
++    let long_block = raw_dirent_block(1, &[(2, &long_name, 264)]);
++    let data = build_image(&[
++        InodeSpec {
++            itype: TYPE_DIR,
++            blocks: vec![DirBlock::Raw(long_block)],
++            nlink: None,
++        },
++        InodeSpec {
++            itype: TYPE_FILE,
++            blocks: Vec::new(),
++            nlink: Some(1),
++        },
++    ]);
++    assert_matches_oracle("raw-too-long", &data);
++    let report = check_report(&data);
++    assert!(report
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::NameInvalid && x.inode == 1 && x.detail == "too_long"));
++
++    // An empty name is a valid record but an invalid name.
++    let empty_block = raw_dirent_block(1, &[(2, b"", 8)]);
++    let data = build_image(&[
++        InodeSpec {
++            itype: TYPE_DIR,
++            blocks: vec![DirBlock::Raw(empty_block)],
++            nlink: None,
++        },
++        InodeSpec {
++            itype: TYPE_FILE,
++            blocks: Vec::new(),
++            nlink: Some(1),
++        },
++    ]);
++    assert_matches_oracle("raw-empty", &data);
++    let report = check_report(&data);
++    assert!(report
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::NameInvalid && x.inode == 1 && x.detail == "empty"));
++}
++
++#[test]
++fn child_zero_records_are_ignored() {
++    let data = build_image(&[
++        dir_with(vec![(0, b"ghost".to_vec()), (2, b"real".to_vec())]),
++        plain_file(),
++    ]);
++    assert_matches_oracle("child-zero-ignored", &data);
++    let report = check_report(&data);
++    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
++    assert_eq!(report.dirent_count, 1);
++}
++
++#[test]
++fn unreachable_inode_and_unreachable_bad_dir_block_are_reported() {
++    // A plain unreachable file.
++    let data = build_image(&[empty_dir(), plain_file()]);
++    assert_matches_oracle("unreachable-file", &data);
++    let report = check_report(&data);
++    assert!(report
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::UnreachableInode && x.inode == 2 && x.detail == "type=1"));
++
++    // An unreachable directory whose entry block is corrupt is still read and
++    // its bad-magic failure is still reported (with a repairable checksum).
++    let mut bad_block = raw_dirent_block(2, &[]);
++    bad_block[0] ^= 0xff;
++    let crc = crc32c_parts(&[&bad_block[0..12], &bad_block[16..BLOCK_SIZE]]);
++    bad_block[12..16].copy_from_slice(&crc.to_le_bytes());
++    let data = build_image(&[
++        empty_dir(),
++        InodeSpec {
++            itype: TYPE_DIR,
++            blocks: vec![DirBlock::Raw(bad_block)],
++            nlink: None,
++        },
++    ]);
++    assert_matches_oracle("unreachable-bad-dir", &data);
++    let report = check_report(&data);
++    assert!(report
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::BlockBad && x.inode == 2 && x.detail == "magic"));
++    assert!(report
++        .diagnostics
++        .iter()
++        .any(|x| x.code == ErrorCode::UnreachableInode && x.inode == 2));
++}
++
++#[test]
++fn reads_are_batched_and_partial_reads_work() {
++    let data = tiny_image();
++    let mut reader = MemReader::new(&data);
++    let report = check_image(&mut reader).expect("check tiny");
++    assert!(report.diagnostics.is_empty());
++    assert!(
++        reader.reads <= 24,
++        "expected batched reads, got {} read_at calls",
++        reader.reads
++    );
++
++    let mut limited = MemReader::limited(&data, 37);
++    let report_partial = check_image(&mut limited).expect("check tiny with partial reads");
++    assert_eq!(report.to_bytes(), report_partial.to_bytes());
++    assert!(limited.reads > reader.reads);
++
++    // A chain with many directory blocks must stay far below one read per
++    // block; this catches a return to per-object positional reads.
++    let mut specs: Vec<InodeSpec> = (1..=40u32)
++        .map(|inode| {
++            if inode < 40 {
++                dir_with(vec![(inode + 1, format!("d{inode}").into_bytes())])
++            } else {
++                dir_with(vec![(41, b"leaf".to_vec())])
++            }
++        })
++        .collect();
++    specs.push(plain_file());
++    let chain = build_image(&specs);
++    let mut reader = MemReader::new(&chain);
++    let report = check_image(&mut reader).expect("check chain");
++    assert!(report.diagnostics.is_empty());
++    assert!(
++        reader.reads <= 64,
++        "expected batched directory reads, got {} read_at calls",
++        reader.reads
++    );
++}
++
++#[test]
++fn fatal_superblock_errors_are_not_reports() {
++    let base = tiny_image();
++    let mut d = base.clone();
++    d[0] ^= 0xff;
++    let mut reader = MemReader::new(&d);
++    assert!(matches!(
++        check_image(&mut reader),
++        Err(FsError::Superblock(_))
++    ));
++
++    let mut d = base.clone();
++    d[8..12].copy_from_slice(&99u32.to_le_bytes());
++    fix_superblock_crc(&mut d);
++    let mut reader = MemReader::new(&d);
++    assert!(matches!(
++        check_image(&mut reader),
++        Err(FsError::Superblock(_))
++    ));
++
++    let mut d = base.clone();
++    d.truncate(BLOCK_SIZE / 2);
++    let mut reader = MemReader::new(&d);
++    assert!(matches!(check_image(&mut reader), Err(FsError::Io(_))));
++}
