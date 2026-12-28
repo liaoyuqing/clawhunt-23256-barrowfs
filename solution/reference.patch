@@ -1,8 +1,8 @@
 diff --git a/src/engine/mod.rs b/src/engine/mod.rs
-index 33715ae..a0931ba 100644
+index 33715ae..de1c571 100644
 --- a/src/engine/mod.rs
 +++ b/src/engine/mod.rs
-@@ -1,15 +1,39 @@
+@@ -1,15 +1,122 @@
 -//! Starter engine: correct but deliberately conservative.
 -//!
 -//! It reads one inode and one directory-entry block at a time through the
@@ -10,47 +10,130 @@ index 33715ae..a0931ba 100644
 -//! HashMap for name deduplication and a BTreeMap for block ownership, and does
 -//! all decoding and CRC32C checks serially. The observable behaviour (diagnostic
 -//! set and canonical report bytes) is the specification; see instruction.md.
-+//! Optimized engine: batched sequential reads, four-thread CRC32C, compact
-+//! arena adjacency, a dense block-owner table and an iterative breadth-first
-+//! traversal. Public behaviour and canonical report bytes are unchanged.
++//! Optimized engine: batched sequential reads, four-thread CRC32C (slicing by
++//! 16), compact arena adjacency, a dense block-owner table, a fast hasher for
++//! per-directory duplicate detection and an iterative breadth-first traversal.
++//! Public behaviour and canonical report bytes are unchanged.
  
  use crate::format::*;
  use crate::{FsError, ImageReader};
 -use std::collections::{BTreeMap, HashMap, VecDeque};
 +use std::collections::HashMap;
-+use std::hash::{BuildHasherDefault, Hasher};
++use std::hash::{BuildHasherDefault, Hash, Hasher};
  use std::io;
 +use std::thread;
 +
-+/// Small deterministic FNV-1a hasher for byte-slice name keys.
-+struct FnvHasher(u64);
-+
-+impl Default for FnvHasher {
-+    fn default() -> Self {
-+        FnvHasher(0xcbf2_9ce4_8422_2325)
-+    }
++/// Small deterministic hasher for byte-slice name keys.
++#[derive(Default)]
++struct FxHasher {
++    hash: u64,
 +}
 +
-+impl Hasher for FnvHasher {
++impl Hasher for FxHasher {
 +    fn finish(&self) -> u64 {
-+        self.0
++        let mut hash = self.hash;
++        hash ^= hash >> 33;
++        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
++        hash ^= hash >> 33;
++        hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
++        hash ^ (hash >> 33)
 +    }
++
 +    fn write(&mut self, bytes: &[u8]) {
-+        for &b in bytes {
-+            self.0 ^= b as u64;
-+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
++        let mut hash = self.hash;
++        let mut chunks = bytes.chunks_exact(8);
++        for chunk in &mut chunks {
++            let word = u64::from_le_bytes([
++                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
++            ]);
++            hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
 +        }
++        let rest = chunks.remainder();
++        if !rest.is_empty() {
++            let mut word = 0u64;
++            for (shift, &byte) in rest.iter().enumerate() {
++                word |= (byte as u64) << (shift * 8);
++            }
++            hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
++        }
++        self.hash = hash;
 +    }
 +}
 +
-+type NameMap<'a> = HashMap<&'a [u8], (), BuildHasherDefault<FnvHasher>>;
++/// Borrowed name key hashed in one call (no length prefix, no per-name allocation).
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct NameKey<'a>(&'a [u8]);
++
++impl Hash for NameKey<'_> {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        state.write(self.0);
++    }
++}
++
++type NameMap<'a> = HashMap<NameKey<'a>, (), BuildHasherDefault<FxHasher>>;
 +
 +const IO_CHUNK: usize = 8 * 1024 * 1024;
 +const THREADS: usize = 4;
++
++/// Sixteen CRC32C slicing tables derived from the eight public format tables.
++fn crc32c_tables16() -> &'static [[u32; 256]; 16] {
++    static TABLE: std::sync::OnceLock<[[u32; 256]; 16]> = std::sync::OnceLock::new();
++    TABLE.get_or_init(|| {
++        let base = crc32c_table();
++        let mut table = [[0u32; 256]; 16];
++        for (slot, source) in table.iter_mut().zip(base.iter()) {
++            *slot = *source;
++        }
++        for k in 8..16 {
++            for i in 0..256 {
++                let prev = table[k - 1][i];
++                table[k][i] = (prev >> 8) ^ table[0][(prev & 0xFF) as usize];
++            }
++        }
++        table
++    })
++}
++
++/// Continue a raw CRC32C state over 16-byte slices at a time.
++fn crc32c_update16(mut state: u32, data: &[u8]) -> u32 {
++    let t = crc32c_tables16();
++    let mut chunks = data.chunks_exact(16);
++    for c in &mut chunks {
++        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ state;
++        let w1 = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
++        let w2 = u32::from_le_bytes([c[8], c[9], c[10], c[11]]);
++        let w3 = u32::from_le_bytes([c[12], c[13], c[14], c[15]]);
++        state = t[15][(lo & 0xFF) as usize]
++            ^ t[14][((lo >> 8) & 0xFF) as usize]
++            ^ t[13][((lo >> 16) & 0xFF) as usize]
++            ^ t[12][((lo >> 24) & 0xFF) as usize]
++            ^ t[11][(w1 & 0xFF) as usize]
++            ^ t[10][((w1 >> 8) & 0xFF) as usize]
++            ^ t[9][((w1 >> 16) & 0xFF) as usize]
++            ^ t[8][((w1 >> 24) & 0xFF) as usize]
++            ^ t[7][(w2 & 0xFF) as usize]
++            ^ t[6][((w2 >> 8) & 0xFF) as usize]
++            ^ t[5][((w2 >> 16) & 0xFF) as usize]
++            ^ t[4][((w2 >> 24) & 0xFF) as usize]
++            ^ t[3][(w3 & 0xFF) as usize]
++            ^ t[2][((w3 >> 8) & 0xFF) as usize]
++            ^ t[1][((w3 >> 16) & 0xFF) as usize]
++            ^ t[0][((w3 >> 24) & 0xFF) as usize];
++    }
++    crc32c_update(state, chunks.remainder())
++}
++
++fn crc32c_parts16(parts: &[&[u8]]) -> u32 {
++    let mut state = 0xFFFF_FFFFu32;
++    for part in parts {
++        state = crc32c_update16(state, part);
++    }
++    state ^ 0xFFFF_FFFF
++}
  
  fn read_exact_at(reader: &mut dyn ImageReader, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
      let mut done = 0;
-@@ -56,214 +80,208 @@ fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+@@ -56,214 +163,302 @@ fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
      a_start < b_start + b_len && b_start < a_start + a_len
  }
  
@@ -63,11 +146,9 @@ index 33715ae..a0931ba 100644
 -    let inode_count = sb.inode_count as u32;
 -    let data_start = sb.data_start();
 -    let mut diagnostics: Vec<Diagnostic> = Vec::new();
-+#[derive(Clone, Copy)]
-+struct ExtentRec {
-+    inode: u32,
-+    start: u64,
-+    count: u32,
++#[inline]
++fn le_u16(buf: &[u8], off: usize) -> u16 {
++    u16::from_le_bytes([buf[off], buf[off + 1]])
 +}
  
 -    // Bitmap: one positional read per bitmap block.
@@ -76,14 +157,47 @@ index 33715ae..a0931ba 100644
 -        let off = (sb.bitmap_start + b) * BLOCK_SIZE as u64;
 -        let dst = &mut bitmap[b as usize * BLOCK_SIZE..(b as usize + 1) * BLOCK_SIZE];
 -        read_exact_at(reader, off, dst)?;
--    }
-+struct InodePart {
-+    itypes: Vec<u16>,
-+    nlinks: Vec<u32>,
-+    bad_crc: Vec<u32>,
-+    bad_type: Vec<(u32, u16)>,
-+    too_many: Vec<(u32, u16)>,
-+    extents: Vec<ExtentRec>,
++#[inline]
++fn le_u32(buf: &[u8], off: usize) -> u32 {
++    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
++}
++
++#[inline]
++fn le_u64(buf: &[u8], off: usize) -> u64 {
++    u64::from_le_bytes([
++        buf[off],
++        buf[off + 1],
++        buf[off + 2],
++        buf[off + 3],
++        buf[off + 4],
++        buf[off + 5],
++        buf[off + 6],
++        buf[off + 7],
++    ])
++}
++
++/// Decode a 128-byte inode and verify its CRC32C with the 16-table loop.
++fn decode_inode_fast(raw: &[u8]) -> Inode {
++    let itype = le_u16(raw, 0);
++    let ext_count = le_u16(raw, 2);
++    let nlink = le_u32(raw, 4);
++    let size = le_u64(raw, 8);
++    let stored_crc = le_u32(raw, 16);
++    let crc_ok = crc32c_parts16(&[&raw[0..16], &raw[20..128]]) == stored_crc;
++    let mut extents = [Extent::default(); MAX_EXTENTS];
++    for (i, slot) in extents.iter_mut().enumerate() {
++        let base = 24 + i * 16;
++        slot.start = le_u64(raw, base);
++        slot.count = le_u32(raw, base + 8);
++    }
++    Inode {
++        itype,
++        ext_count,
++        nlink,
++        size,
++        crc_ok,
++        extents,
+     }
 +}
  
 -    // Inodes: one positional read per inode.
@@ -99,6 +213,22 @@ index 33715ae..a0931ba 100644
 -        let inode = decode_inode(&raw);
 -        itypes[i as usize] = inode.itype;
 -        nlinks[i as usize] = inode.nlink;
++#[derive(Clone, Copy)]
++struct ExtentRec {
++    inode: u32,
++    start: u64,
++    count: u32,
++}
++
++struct InodePart {
++    itypes: Vec<u16>,
++    nlinks: Vec<u32>,
++    bad_crc: Vec<u32>,
++    bad_type: Vec<(u32, u16)>,
++    too_many: Vec<(u32, u16)>,
++    extents: Vec<ExtentRec>,
++}
++
 +fn parse_inode_part(base_inode: u32, bytes: &[u8]) -> InodePart {
 +    let n = bytes.len() / INODE_SIZE;
 +    let mut part = InodePart {
@@ -110,7 +240,7 @@ index 33715ae..a0931ba 100644
 +        extents: Vec::new(),
 +    };
 +    for (k, raw) in bytes.chunks_exact(INODE_SIZE).enumerate() {
-+        let inode = decode_inode(raw);
++        let inode = decode_inode_fast(raw);
 +        let id = base_inode + k as u32;
 +        part.itypes.push(inode.itype);
 +        part.nlinks.push(inode.nlink);
@@ -218,7 +348,48 @@ index 33715ae..a0931ba 100644
 -    for dir in 1..inode_count {
 -        if itypes[dir as usize] != TYPE_DIR {
 -            continue;
--        }
++#[derive(Clone, Copy)]
++struct EntryRec {
++    parent: u32,
++    child: u32,
++    off: u32,
++    len: u32,
++    block: u32,
++}
++
++struct DirPart {
++    entries: Vec<EntryRec>,
++    names: Vec<u8>,
++    bad: Vec<(u32, u32, &'static str)>,
++}
++
++/// Validate one directory-entry block and append its live entries/names.
++fn parse_one_block(part: &mut DirPart, raw: &[u8], dir: u32, block: u32) {
++    if raw.len() < BLOCK_SIZE {
++        part.bad.push((dir, block, "layout"));
++        return;
++    }
++    if le_u32(raw, 0) != DIRENT_MAGIC {
++        part.bad.push((dir, block, "magic"));
++        return;
++    }
++    if le_u32(raw, 4) != dir {
++        part.bad.push((dir, block, "owner"));
++        return;
++    }
++    if crc32c_parts16(&[&raw[0..12], &raw[16..BLOCK_SIZE]]) != le_u32(raw, 12) {
++        part.bad.push((dir, block, "crc"));
++        return;
++    }
++    let entries_before = part.entries.len();
++    let names_before = part.names.len();
++    let mut off = DIRENT_HEADER;
++    let mut layout_ok = true;
++    while off < BLOCK_SIZE {
++        if off + 8 > BLOCK_SIZE {
++            layout_ok = false;
++            break;
+         }
 -        for ext in &extents[dir as usize] {
 -            for b in ext.start..ext.start + ext.count as u64 {
 -                read_exact_at(reader, b * BLOCK_SIZE as u64, &mut block_buf)?;
@@ -249,20 +420,41 @@ index 33715ae..a0931ba 100644
 -                            dirent_count += 1;
 -                        }
 -                    }
-+struct EntryRec {
-+    parent: u32,
-+    child: u32,
-+    off: u32,
-+    len: u32,
-+    block: u32,
+-                }
+-            }
++        let child = le_u32(raw, off);
++        let name_len = le_u16(raw, off + 4) as usize;
++        let reclen = le_u16(raw, off + 6) as usize;
++        if reclen == 0 {
++            break;
++        }
++        if reclen < 8 || reclen % 4 != 0 || off + reclen > BLOCK_SIZE || 8 + name_len > reclen {
++            layout_ok = false;
++            break;
++        }
++        if child != 0 {
++            let name = &raw[off + 8..off + 8 + name_len];
++            let name_off = part.names.len() as u32;
++            part.names.extend_from_slice(name);
++            part.entries.push(EntryRec {
++                parent: dir,
++                child,
++                off: name_off,
++                len: name_len as u32,
++                block,
++            });
+         }
++        off += reclen;
+     }
++    if !layout_ok {
++        part.entries.truncate(entries_before);
++        part.names.truncate(names_before);
++        part.bad.push((dir, block, "layout"));
++    }
 +}
-+
-+struct DirPart {
-+    entries: Vec<EntryRec>,
-+    names: Vec<u8>,
-+    bad: Vec<(u32, u32, &'static str)>,
-+}
-+
+ 
+-    for entries in dir_entries.iter_mut() {
+-        entries.sort_by_key(|(_, _, block)| *block);
 +fn parse_dir_part(refs: &[(u32, u32)], chunk: &[u8], first_block: u32) -> DirPart {
 +    let mut part = DirPart {
 +        entries: Vec::new(),
@@ -271,27 +463,12 @@ index 33715ae..a0931ba 100644
 +    };
 +    for &(block, dir) in refs {
 +        let off = (block - first_block) as usize * BLOCK_SIZE;
-+        let raw = &chunk[off..off + BLOCK_SIZE];
-+        match parse_dirent_block(raw, dir) {
-+            Err(reason) => part.bad.push((dir, block, reason)),
-+            Ok(entries) => {
-+                for entry in entries {
-+                    let name_off = part.names.len();
-+                    part.names.extend_from_slice(entry.name);
-+                    part.entries.push(EntryRec {
-+                        parent: dir,
-+                        child: entry.child,
-+                        off: name_off as u32,
-+                        len: entry.name.len() as u32,
-+                        block,
-+                    });
-                 }
-             }
-         }
++        parse_one_block(&mut part, &chunk[off..off + BLOCK_SIZE], dir, block);
      }
 +    part
 +}
-+
+ 
+-    // Breadth-first traversal from the root, stable queue order.
 +#[allow(clippy::too_many_arguments)]
 +fn build_report(
 +    sb: &Superblock,
@@ -308,9 +485,7 @@ index 33715ae..a0931ba 100644
 +    let total_blocks = sb.total_blocks as u32;
 +    let data_start = sb.data_start();
 +    let mut diagnostics = diagnostics;
- 
--    for entries in dir_entries.iter_mut() {
--        entries.sort_by_key(|(_, _, block)| *block);
++
 +    // Per-directory adjacency in canonical order: ascending block, then entry order.
 +    let mut counts = vec![0u32; inode_count as usize];
 +    for e in entries {
@@ -337,9 +512,8 @@ index 33715ae..a0931ba 100644
 +        name_off[idx] = e.off;
 +        name_len[idx] = e.len;
 +        entry_block[idx] = e.block;
-     }
- 
--    // Breadth-first traversal from the root, stable queue order.
++    }
++
 +    // Iterative breadth-first traversal with stable entry order.
      let mut visited = vec![false; inode_count as usize];
 -    let mut queue: VecDeque<u32> = VecDeque::new();
@@ -360,6 +534,9 @@ index 33715ae..a0931ba 100644
 +        seen.clear();
 +        let start = starts[dir as usize] as usize;
 +        let end = starts[dir as usize + 1] as usize;
++        if seen.capacity() < end - start {
++            seen.reserve(end - start);
++        }
 +        for idx in start..end {
 +            let off = name_off[idx] as usize;
 +            let len = name_len[idx] as usize;
@@ -374,7 +551,7 @@ index 33715ae..a0931ba 100644
 +                ));
              }
 -            if seen.insert(name.as_slice(), ()).is_some() {
-+            if seen.insert(name, ()).is_some() {
++            if seen.insert(NameKey(name), ()).is_some() {
                  diagnostics.push(Diagnostic::new(
                      ErrorCode::DirDupName,
                      dir,
@@ -422,7 +599,7 @@ index 33715ae..a0931ba 100644
              }
          }
      }
-@@ -301,11 +319,10 @@ pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
+@@ -301,11 +496,10 @@ pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
          }
      }
  
@@ -436,7 +613,7 @@ index 33715ae..a0931ba 100644
          if expect && !actual {
              diagnostics.push(Diagnostic::new(ErrorCode::BitmapMismatch, 0, b, "missing"));
          } else if !expect && actual {
-@@ -313,10 +330,226 @@ pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
+@@ -313,10 +507,229 @@ pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
          }
      }
  
@@ -634,15 +811,18 @@ index 33715ae..a0931ba 100644
 +            }
 +        });
 +        for part in parts {
++            let mut part = part;
 +            for (dir, block, reason) in part.bad {
 +                diagnostics.push(Diagnostic::new(ErrorCode::BlockBad, dir, block, reason));
 +            }
 +            let shift = names.len() as u32;
 +            names.extend_from_slice(&part.names);
-+            for mut e in part.entries {
-+                e.off += shift;
-+                entries.push(e);
++            if shift != 0 {
++                for e in &mut part.entries {
++                    e.off += shift;
++                }
 +            }
++            entries.extend_from_slice(&part.entries);
 +        }
 +        dir_index = end;
 +    }
@@ -669,10 +849,10 @@ index 33715ae..a0931ba 100644
  }
 diff --git a/tests/engine_contract.rs b/tests/engine_contract.rs
 new file mode 100644
-index 0000000..aa68047
+index 0000000..33c71af
 --- /dev/null
 +++ b/tests/engine_contract.rs
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,507 @@
 +//! Black-box contract tests for the engine (public API only).
 +
 +use barrowfs::format::*;
@@ -1024,10 +1204,19 @@ index 0000000..aa68047
 +    fn base_builder() -> Builder {
 +        let mut b = Builder::new(8);
 +        b.dir(1, vec![(2, b"d2".to_vec()), (3, b"d3".to_vec())]);
-+        b.dir(2, vec![(4, b"same".to_vec()), (5, b"only".to_vec())]);
-+        b.dir(3, vec![(4, b"same".to_vec())]);
++        b.dir(
++            2,
++            vec![
++                (4, b"same".to_vec()),
++                (5, b"only".to_vec()),
++                (6, b"extra2".to_vec()),
++            ],
++        );
++        b.dir(3, vec![(4, b"same".to_vec()), (7, b"extra3".to_vec())]);
 +        b.file(4);
 +        b.file(5);
++        b.file(6);
++        b.file(7);
 +        b
 +    }
 +

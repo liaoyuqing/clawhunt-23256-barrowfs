@@ -22,24 +22,25 @@ any reference or hidden test was shown to it.
 | `model.json` | Model identity, context, input files, input digest, timestamps |
 | `raw-answer.md` | Verbatim final answer from the model |
 | `candidate.patch` | Final patch extracted from the trial workspace (`src/engine/mod.rs`, `tests/engine_contract.rs`) |
-| `score.json` | Grader output for the candidate patch (same gate as every arm) |
-| `rerun.log` | Grader log from that run |
+| `score.json` | Target-container grader output for the candidate patch (same gate as every arm) |
+| `rerun.log` | Grader lines from the container run |
 
 The trial workspace also received a small unique-temp-filename fix in
 `tests/public.rs`; the same fix already ships in the published starter, so it
 is omitted from `candidate.patch` (the patch applies cleanly to the starter).
 
-## Result
+## Result (target container)
 
-The candidate patch scored **100 / 100 and passed** the same gate: own tests
-15/15 (4 public + 11 added), hidden suites 22/22, all three mutants killed by
-its own tests, fmt and clippy clean, mixed median 0.046× starter (584 ms vs
-12,684 ms), skewed median 0.069× (178 ms vs 2,579 ms), 43 / 11 read calls,
-peak RSS 152 MB / 61 MB, zero diagnostics on both benchmark images. The model
-rewrote the engine with 8 MiB batched reads, four scoped workers per chunk,
-slicing-by-16 CRC32C, compact arena storage, a dense owner table and iterative
-BFS, and added an independent-oracle contract suite. It was not told the
-reference implementation or the hidden test contents.
+The candidate patch scored **100 / 100 and passed** the same gate inside
+`barrowfs-task:1.85` (`--network none --cpus=4 --memory=4g`): own tests 15/15
+(4 public + 11 added), hidden suites 22/22, all three mutants killed by its own
+tests, fmt and clippy clean, mixed median 0.105× starter (215 ms vs 2,050 ms),
+skewed median 0.162× (66 ms vs 409 ms), 43 / 11 read calls, peak RSS 141 MB /
+67 MB, zero diagnostics on both benchmark images. The model rewrote the engine
+with 8 MiB batched reads, four scoped workers per chunk, slicing-by-16 CRC32C,
+compact arena storage, a dense owner table and iterative BFS, and added an
+independent-oracle contract suite. It was not told the reference implementation
+or the hidden test contents.
 
 The trial also reports its own view of remaining risks (skewed margin under a
 loaded host, gap-filled spans for non-contiguous directory layouts, dense owner

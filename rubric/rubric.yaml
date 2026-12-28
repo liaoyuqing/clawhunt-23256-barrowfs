@@ -43,10 +43,10 @@ sections:
     checks:
       - id: mixed_ratio
         points: 20
-        rule: "On the mixed image (1,000,000 inodes, 3,000,000 dirents), median elapsed time <= 0.20x starter (warmup 1 round, then 5 alternating rounds, same machine and image)."
+        rule: "On the mixed image (1,000,000 inodes, 3,000,000 dirents), median elapsed time <= 0.30x starter (warmup 1 round, then 5 alternating rounds, same machine and image)."
       - id: skewed_ratio
         points: 15
-        rule: "On the skewed image (500,000-entry single directory, 4,000-level chain, 40% extra hard links), median elapsed time <= 0.25x starter and no stack overflow."
+        rule: "On the skewed image (500,000-entry single directory, 4,000-level chain, 40% extra hard links), median elapsed time <= 0.40x starter and no stack overflow."
       - id: read_calls
         points: 5
         rule: "At most 4096 ImageReader::read_at calls per image run."

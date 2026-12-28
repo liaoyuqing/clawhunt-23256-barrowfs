@@ -10,10 +10,19 @@ use hidden_support::*;
 fn base_builder() -> Builder {
     let mut b = Builder::new(8);
     b.dir(1, vec![(2, b"d2".to_vec()), (3, b"d3".to_vec())]);
-    b.dir(2, vec![(4, b"same".to_vec()), (5, b"only".to_vec())]);
-    b.dir(3, vec![(4, b"same".to_vec())]);
+    b.dir(
+        2,
+        vec![
+            (4, b"same".to_vec()),
+            (5, b"only".to_vec()),
+            (6, b"extra2".to_vec()),
+        ],
+    );
+    b.dir(3, vec![(4, b"same".to_vec()), (7, b"extra3".to_vec())]);
     b.file(4);
     b.file(5);
+    b.file(6);
+    b.file(7);
     b
 }
 
@@ -27,7 +36,7 @@ fn valid_image_has_zero_diagnostics() {
     let report = check(&image);
     assert_eq!(report.diagnostics.len(), 0, "unexpected: {:?}", report.diagnostics);
     assert_eq!(report.inode_count, 8);
-    assert_eq!(report.dirent_count, 5);
+    assert_eq!(report.dirent_count, 7);
     assert_eq!(report.total_blocks, 10);
     let text = String::from_utf8(report.to_bytes()).unwrap();
     assert!(text.starts_with("BARROWFS-FSCK-REPORT v1\n"));

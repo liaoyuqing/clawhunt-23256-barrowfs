@@ -1,8 +1,8 @@
 diff --git a/src/engine/mod.rs b/src/engine/mod.rs
-index a0931ba..ca7e2b8 100644
+index de1c571..635ed8e 100644
 --- a/src/engine/mod.rs
 +++ b/src/engine/mod.rs
-@@ -460,13 +460,6 @@ pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
+@@ -637,13 +637,6 @@ pub fn check(reader: &mut dyn ImageReader) -> Result<Report, FsError> {
              let first = owner[bi];
              if first == 0 {
                  owner[bi] = rec.inode;

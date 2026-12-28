@@ -1,0 +1,51 @@
+== make test ==
+make test EXIT=0
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+== make eval ARM=reference ==
+reference EXIT=0
+[grader] fmt_ok=true clippy_ok=true
+[grader] own tests ok=true passed=11 failed=0 []
+[grader] hidden hidden_contract: ok=true passed=15 failed=0 []
+[grader] hidden hidden_deep: ok=true passed=4 failed=0 []
+[grader] hidden hidden_determinism: ok=true passed=3 failed=0 []
+[grader] perf mixed: baseline=7034.3ms arm=1046.1ms ratio=0.149 limit=0.30 passed=true reads=43 rss_kb=186604 diags=0
+[grader] perf skewed: baseline=671.8ms arm=155.8ms ratio=0.232 limit=0.40 passed=true reads=11 rss_kb=69224 diags=0
+[grader] arm=reference total=100 pass=true blocking=0
+  "style": {"fmt_ok": true, "clippy_ok": true},
+== make eval ARM=starter ==
+starter EXIT=2
+[grader] fmt_ok=true clippy_ok=true
+[grader] own tests ok=true passed=4 failed=0 []
+[grader] hidden hidden_contract: ok=true passed=15 failed=0 []
+[grader] hidden hidden_deep: ok=true passed=4 failed=0 []
+[grader] hidden hidden_determinism: ok=true passed=3 failed=0 []
+[grader] perf mixed: baseline=2799.0ms arm=2799.0ms ratio=1.000 limit=0.30 passed=false reads=7050003 rss_kb=273308 diags=0
+[grader] perf skewed: baseline=564.7ms arm=564.7ms ratio=1.000 limit=0.40 passed=false reads=1318945 rss_kb=86428 diags=0
+[grader] arm=starter total=53 pass=false blocking=0
+  "style": {"fmt_ok": true, "clippy_ok": true},
+== make mutants ==
+mutants EXIT=0
+[grader] mutant m1_cross_dir_dup: before=8f9fe62f after=5f83dcac killed=true failed=["same_name_in_different_directories_is_legal", "valid_image_has_zero_diagnostics"]
+[grader] mutant m2_first_owner: before=8f9fe62f after=44b587c3 killed=true failed=["duplicate_block_owner_is_reported_with_first_owner"]
+[grader] mutant m3_depth_truncate: before=8f9fe62f after=e1aaa50e killed=true failed=["deep_chain_of_5000_is_valid_and_iterative", "deep_chain_with_hard_links_remains_valid", "deep_cycle_is_found_below_depth_64", "unreachable_inode_is_found_beyond_depth_64"]
+[grader] mutants all_caught=true -> evidence/mutants.json
+== files ==
+evidence:
+README.md
+build.log
+model-trial
+mutants.json
+reference.json
+starter.json
+verification
+
+evidence/model-trial:
+README.md
+candidate.patch
+model.json
+prompt.md
+raw-answer.md
+rerun.log
+score.json

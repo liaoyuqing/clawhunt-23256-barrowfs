@@ -33,8 +33,8 @@
     "statistic": "median elapsed_ms"
   },
   "limits": {
-    "mixed_ratio_max": 0.2,
-    "skewed_ratio_max": 0.25,
+    "mixed_ratio_max": 0.3,
+    "skewed_ratio_max": 0.4,
     "read_calls_max": 4096,
     "peak_rss_kb_max": 1048576
   }

@@ -1,8 +1,8 @@
 diff --git a/src/engine/mod.rs b/src/engine/mod.rs
-index a0931ba..936a3d6 100644
+index de1c571..d572520 100644
 --- a/src/engine/mod.rs
 +++ b/src/engine/mod.rs
-@@ -234,6 +234,9 @@ fn build_report(
+@@ -408,6 +408,9 @@ fn build_report(
      while head < queue.len() {
          let dir = queue[head];
          head += 1;

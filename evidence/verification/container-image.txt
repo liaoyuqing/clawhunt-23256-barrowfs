@@ -1,0 +1,12 @@
+Target container verification (A.0 review round 2)
+
+- Docker Desktop 29.10.1 (Linux containers).
+- Image build: docker build -t barrowfs-task:1.85 environment
+  environment/Dockerfile: FROM rust:1.85-bookworm; ENV CARGO_NET_OFFLINE=true; WORKDIR /app;
+  RUN rustup component add rustfmt clippy; COPY Cargo.toml Cargo.lock ./; COPY src ./src;
+  COPY tests ./tests; RUN cargo build --release --offline --locked
+- Toolchain inside the image: rustc 1.85.1, cargo 1.85.1, rustfmt 1.8.0-stable, clippy 0.1.85, git 2.39.5, GNU Make 4.3.
+- Run command: docker run --rm --network none --cpus=4 --memory=4g -v <repo-volume>:/work -w /work barrowfs-task:1.85 sh -c "<command>"
+- The repository was copied into a Docker volume (container ext4) before measuring. Binding a Windows drive into /work made the starter's millions of small pread calls artificially slow and was not used for evidence.
+- Commands: make test; make eval ARM=reference; make eval ARM=starter; make mutants; make eval ARM=candidate CAND=evidence/model-trial/candidate.patch
+- Results: see evidence/reference.json, evidence/starter.json, evidence/mutants.json, evidence/model-trial/score.json, bench/rounds.csv, and the container-*.log files in this directory.

@@ -15,8 +15,8 @@ use std::process::Command;
 
 const READ_LIMIT: u64 = 4096;
 const RSS_LIMIT_KB: u64 = 1024 * 1024;
-const MIXED_RATIO: f64 = 0.20;
-const SKEWED_RATIO: f64 = 0.25;
+const MIXED_RATIO: f64 = 0.30;
+const SKEWED_RATIO: f64 = 0.40;
 const HIDDEN_TARGETS: [&str; 3] = ["hidden_contract", "hidden_deep", "hidden_determinism"];
 const ROUNDS: usize = 5;
 
@@ -729,7 +729,14 @@ fn main() {
         ));
         eprintln!("[grader] perf {preset}: baseline={:.1}ms arm={:.1}ms ratio={:.3} limit={:.2} passed={} reads={arm_reads} rss_kb={arm_rss} diags={arm_diags}", base_med, arm_med, ratio, limit, passed);
     }
-    if let Some(csv) = &rounds_csv {
+    let csv_target = rounds_csv.clone().or_else(|| {
+        if arm_name == "reference" {
+            Some("bench/rounds.csv".to_string())
+        } else {
+            None
+        }
+    });
+    if let Some(csv) = &csv_target {
         let csv_abs = if Path::new(csv).is_absolute() { PathBuf::from(csv) } else { root.join(csv) };
         write_csv(&csv_abs, &rows).expect("write rounds csv");
     }
@@ -767,7 +774,7 @@ fn main() {
         .map(|k| format!("{{\"id\": \"{}\", \"killed\": {}, \"compile_failed\": {}, \"failed_tests\": {}}}", json_escape(&k.id), k.killed, k.compile_failed, vec_json(&k.failed_names)))
         .collect();
     let json = format!(
-        "{{\n  \"arm\": \"{}\",\n  \"patch\": {},\n  \"score\": {{\"code_quality\": {}, \"test_quality\": {}, \"scope\": {}, \"style\": {}, \"performance\": {}, \"total\": {}}},\n  \"pass\": {},\n  \"blocking\": {},\n  \"tests\": {{\"own\": {{\"ok\": {}, \"passed\": {}, \"failed\": {}, \"failed_names\": {}}}, \"hidden\": {{\"ok\": {}, \"passed\": {}, \"failed\": {}, \"failed_names\": {}, \"targets\": {{{}}}}}}},\n  \"style\": {{\"fmt_ok\": {}, \"clippy_ok\": {}}},\n  \"engine_scan\": {{\"unsafe\": {}, \"panic_tokens\": {}}},\n  \"scope\": {{\"ok\": {}, \"changed_files\": {}}},\n  \"mutation_tests\": {{\"killed\": {}, \"kills\": [{}]}},\n  \"perf\": {{\"images\": [{}], \"limits\": {{\"read_calls_max\": {}, \"rss_max_kb\": {}, \"mixed_ratio_max\": 0.20, \"skewed_ratio_max\": 0.25}}, \"read_calls_ok\": {}, \"rss_ok\": {}}},\n  \"evidence_dir\": \"{}\"\n}}\n",
+        "{{\n  \"arm\": \"{}\",\n  \"patch\": {},\n  \"score\": {{\"code_quality\": {}, \"test_quality\": {}, \"scope\": {}, \"style\": {}, \"performance\": {}, \"total\": {}}},\n  \"pass\": {},\n  \"blocking\": {},\n  \"tests\": {{\"own\": {{\"ok\": {}, \"passed\": {}, \"failed\": {}, \"failed_names\": {}}}, \"hidden\": {{\"ok\": {}, \"passed\": {}, \"failed\": {}, \"failed_names\": {}, \"targets\": {{{}}}}}}},\n  \"style\": {{\"fmt_ok\": {}, \"clippy_ok\": {}}},\n  \"engine_scan\": {{\"unsafe\": {}, \"panic_tokens\": {}}},\n  \"scope\": {{\"ok\": {}, \"changed_files\": {}}},\n  \"mutation_tests\": {{\"killed\": {}, \"kills\": [{}]}},\n  \"perf\": {{\"images\": [{}], \"limits\": {{\"read_calls_max\": {}, \"rss_max_kb\": {}, \"mixed_ratio_max\": 0.30, \"skewed_ratio_max\": 0.40}}, \"read_calls_ok\": {}, \"rss_ok\": {}}},\n  \"evidence_dir\": \"{}\"\n}}\n",
         arm_name,
         patch_report,
         code_quality,

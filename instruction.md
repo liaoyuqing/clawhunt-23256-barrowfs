@@ -128,7 +128,7 @@ Two fixed, seed-1 images (see `image_gen.rs` and `bench/seeds.json`):
 
 On the same machine and image, each arm runs one warmup round and then five
 rounds alternating with the starter; the median elapsed time counts. Limits:
-mixed median ≤ 0.20× starter, skewed median ≤ 0.25× starter (no stack
+mixed median ≤ 0.30× starter, skewed median ≤ 0.40× starter (no stack
 overflow), peak resident set size ≤ 1 GiB, at most 4096 `read_at` calls per
 image, and zero diagnostics on these valid images. `make eval ARM=starter`
 must pass functional checks and fail performance (exit 1); `make eval

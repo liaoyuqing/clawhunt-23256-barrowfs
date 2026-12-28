@@ -1,0 +1,12 @@
+[grader] arm=candidate changed=["src/engine/mod.rs", "tests/engine_contract.rs"] scope_ok=true unsafe=false panic_token
+[grader] fmt_ok=true clippy_ok=true
+[grader] own tests ok=true passed=15 failed=0 []
+[grader] mutant m1_cross_dir_dup: killed=true compile_failed=false failed=["cross_directory_duplicate_names_are_not_rep
+[grader] mutant m2_first_owner: killed=true compile_failed=false failed=["corruption_matrix_matches_oracle"]
+[grader] mutant m3_depth_truncate: killed=true compile_failed=false failed=["deep_directory_chain_is_fully_traversed",
+[grader] hidden hidden_contract: ok=true passed=15 failed=0 []
+[grader] hidden hidden_deep: ok=true passed=4 failed=0 []
+[grader] hidden hidden_determinism: ok=true passed=3 failed=0 []
+[grader] perf mixed: baseline=2049.9ms arm=215.5ms ratio=0.105 limit=0.30 passed=true reads=43 rss_kb=144760 diags=0
+[grader] perf skewed: baseline=408.7ms arm=66.2ms ratio=0.162 limit=0.40 passed=true reads=11 rss_kb=68924 diags=0
+[grader] arm=candidate total=100 pass=true blocking=0
